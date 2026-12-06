@@ -78,6 +78,17 @@
 "最近编辑" = "Recently Edited";
 "查看全部" = "View All";
 "还没有文章" = "No articles yet";
+"此目录还没有文章" = "No articles in this folder yet";
+"上个月" = "Previous Month";
+"下个月" = "Next Month";
+"从文章库选择要阅读的文章。" = "Choose an article from your library to read.";
+"关闭标签页“%@”" = "Close the tab “%@”";
+"转为草稿" = "Move to Drafts";
+"更新文章" = "Update Article";
+"已恢复“%@”" = "Restored “%@”";
+"请在项目所属的文章目录内移动。" = "Move items within their original article library.";
+"写下第一篇文章，它会显示在这里。" = "Write your first article and it will appear here.";
+"添加文章到源文件夹后，它们会显示在这里。" = "Articles added to the source folder will appear here.";
 "从一篇新笔记开始。" = "Start with a new note.";
 "写第一篇" = "Write Your First Article";
 "少" = "Less";
@@ -272,6 +283,7 @@
 "单列" = "Single Column";
 "双列瀑布" = "Two-column Masonry";
 "三列瀑布" = "Three-column Masonry";
+"最多 %@ 列" = "Up to %@ columns";
 "已筛选收藏" = "Favorites Filtered";
 "发布第一条图文动态，它会显示在这里。" = "Publish your first post and it will appear here.";
 "可清空搜索关键词或标签筛选后重试。" = "Clear the search text or tag filters and try again.";
@@ -1220,6 +1232,20 @@
 "雾紫" = "Lavender";
 
 "石墨灰" = "Graphite";
+
+"Flexoki 纸白" = "Flexoki Paper";
+"Flexoki 墨黑" = "Flexoki Black";
+"Flexoki 红" = "Flexoki Red";
+"Flexoki 橙" = "Flexoki Orange";
+"Flexoki 黄" = "Flexoki Yellow";
+"Flexoki 绿" = "Flexoki Green";
+"Flexoki 青" = "Flexoki Cyan";
+"Flexoki 蓝" = "Flexoki Blue";
+"Flexoki 紫" = "Flexoki Purple";
+"Flexoki 洋红" = "Flexoki Magenta";
+"暖纸色与柔和灰阶" = "Warm paper and soft grays";
+"墨色与高对比灰阶" = "Ink tones and high-contrast grays";
+"纸白与墨黑底色，强调色随外观切换" = "Paper and ink backgrounds with accents that adapt to light and dark modes";
 
 "白色纸面，清爽蓝调" = "White paper with fresh blue accents";
 
@@ -2510,3 +2536,39 @@
 "取消私密" = "Remove Private Status";
 "开启隐私模式" = "Enable Privacy Mode";
 "关闭隐私模式" = "Disable Privacy Mode";
+"管理命令与快捷键" = "Manage Commands and Shortcuts";
+"显示更多快照" = "Show More Snapshots";
+"恢复默认命令设置？" = "Restore default command settings?";
+"将重置快捷键、固定命令和最近使用记录。" = "This will reset shortcuts, pinned commands, and recently used commands.";
+"缩放" = "Zoom";
+"复制错误信息" = "Copy Error Message";
+"已保存，刷新问答列表失败：%@" = "Saved, but the Q&A list could not be refreshed: %@";
+"清除当前工作区的邮件设置？" = "Clear email settings for this workspace?";
+"将移除 SMTP 配置和已保存的授权码。" = "This will remove the SMTP configuration and saved password.";
+"移除当前密钥？" = "Remove the current key?";
+"下次使用 %@ 时需要重新输入 API Key。" = "You will need to enter an API key the next time you use %@.";
+"请输入 1024 至 65535 之间的端口号。" = "Enter a port number from 1024 to 65535.";
+"已复制配对信息" = "Copied Pairing Information";
+"请输入以 http:// 或 https:// 开头的网页地址。" = "Enter a web address starting with http:// or https://.";
+"画布加载失败" = "Canvas could not be loaded";
+"画布进程已退出。请重新加载画布。" = "The canvas process exited. Reload the canvas to continue.";
+"无法加载画布组件，请重新加载。" = "The canvas components could not be loaded. Try reloading.";
+"管理分组" = "Manage Group";
+"管理相册" = "Manage Album";
+"已将 %@ 张图片移到「%@」。" = "Moved %@ photo(s) to “%@”.";
+"已导入 %@ 张图片到「%@」。" = "Imported %@ photo(s) into “%@”.";
+"已将 %@ 个文件移到「%@」。" = "Moved %@ file(s) to “%@”.";
+"已导入 %@ 个文件到「%@」。" = "Imported %@ file(s) into “%@”.";
+"影音介绍已保存。" = "Media description saved.";
+"显示全部待办" = "Show All Tasks";
+"已添加「%@」，当前筛选未显示。" = "Added “%@”. It is hidden by the current filter.";
+"微博已发布。" = "Moment published.";
+"微博修改已保存。" = "Moment updated.";
+"微博已保存，后续输入仍待保存。" = "Moment saved. Your latest edits are still in the editor.";
+"请等媒体上传完成后再切换编辑内容。" = "Wait for the media upload to finish before editing another moment.";
+"整段聊天已转存" = "Conversation Saved";
+"已复制" = "Copied";
+"复制消息" = "Copy Message";
+"连接聊天服务…" = "Connect to Chat…";
+"连接后即可开始聊天" = "Connect to start chatting";
+"还没有会话" = "No conversations yet";

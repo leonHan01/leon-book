@@ -22,3 +22,39 @@ test('explicit save stops outstanding autosaves before removing the draft', asyn
   await Promise.all([settling, flushing]);
   assert.deepEqual(writes, ['first edit']);
 });
+
+test('closing during a slow autosave waits for edits made while the first write was pending', async () => {
+  let text = '旧正文';
+  let finish;
+  const delay = new Promise(resolve => { finish = resolve; });
+  const writes = [];
+  const draft = autosaveArticleDraft(() => text, async snapshot => {
+    writes.push(snapshot);
+    await delay;
+  }, () => {}, false);
+  draft.changed();
+  const closing = draft.flush();
+  await Promise.resolve();
+  text = '最新正文';
+  draft.changed();
+  assert.equal(draft.hasUnsavedChanges(), true);
+  finish();
+  assert.equal(await closing, true);
+  assert.deepEqual(writes, ['旧正文', '最新正文']);
+  assert.equal(draft.hasUnsavedChanges(), false);
+  await draft.settle();
+});
+
+test('a failed draft write keeps the editor dirty and can be retried', async () => {
+  let offlineStorageFailure = true;
+  const draft = autosaveArticleDraft(() => '保留的输入', async value => {
+    if (offlineStorageFailure) throw new Error('存储失败');
+    assert.equal(value, '保留的输入');
+  }, () => {}, false);
+  draft.changed();
+  assert.equal(await draft.flush(), false);
+  assert.equal(draft.hasUnsavedChanges(), true);
+  offlineStorageFailure = false;
+  assert.equal(await draft.flush(), true);
+  assert.equal(draft.hasUnsavedChanges(), false);
+});

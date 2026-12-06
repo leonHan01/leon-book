@@ -16,6 +16,27 @@ struct MessageMarkdown {
         var rows: [[AttributedString]] = []
     }
 
+    private final class CacheBox {
+        let value: MessageMarkdown
+        init(_ value: MessageMarkdown) { self.value = value }
+    }
+
+    private static let parseCache: NSCache<NSString, CacheBox> = {
+        let cache = NSCache<NSString, CacheBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func cached(_ source: String) -> MessageMarkdown {
+        let key = source as NSString
+        if let hit = parseCache.object(forKey: key) {
+            return hit.value
+        }
+        let parsed = MessageMarkdown(source)
+        parseCache.setObject(CacheBox(parsed), forKey: key)
+        return parsed
+    }
+
     let blocks: [Block]
 
     init(_ source: String) {

@@ -21,6 +21,21 @@ public actor LocalBlogStore {
     var portableSidecarLastError: String?
     private var directoryLock: ExclusiveDirectoryLock?
     var markdownWorkspaceSource: NativeMarkdownWorkspaceSource
+    var markdownWorkspaceSourceStamp: (exists: Bool, size: UInt64, modifiedAt: TimeInterval)?
+    var cachedArticleRelationIndex: (
+        dataVersion: Int,
+        totalChanges: Int,
+        showsPrivate: Bool,
+        summariesBySlug: [String: NativeArticleSummary],
+        resolver: NativeArticleLinkIdentityIndex
+    )?
+    private let sqlJSONEncoder = JSONEncoder()
+    private let prettyJSONEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }()
+    private let jsonDecoder = JSONDecoder()
 
     private var databaseURL: URL { rootURL.appendingPathComponent("leon-book.sqlite") }
     var markdownWorkspaceSourceURL: URL {
@@ -344,10 +359,17 @@ public actor LocalBlogStore {
         try prepare()
         let calendar = Calendar.current
         let firstDay = calendar.startOfDay(for: since)
+        // Subtract one day for the indexed SQL lower bound to accommodate timezone offsets.
+        let sqlLowerBound = NativeTimestamp.string(from: firstDay.addingTimeInterval(-24 * 60 * 60))
         var counts: [String: Int] = [:]
 
-        for event in try allActivityEvents() {
-            guard let date = activityDate(from: event.createdAt), date >= firstDay else { continue }
+        try db().query(
+            "SELECT created_at FROM activity_events WHERE created_at >= ?",
+            values: [.text(sqlLowerBound)]
+        ) { row in
+            guard let createdAt = row.text(at: 0),
+                  let date = activityDate(from: createdAt),
+                  date >= firstDay else { return }
             let key = activityDateKey(for: date, calendar: calendar)
             counts[key, default: 0] += 1
         }
@@ -1259,10 +1281,13 @@ public actor LocalBlogStore {
             "UPDATE articles SET deleted_at = ?, delete_expires_at = ? WHERE slug = ?",
             values: [.text(deletedAt), .text(expiresAt), .text(safeSlug)]
         )
-        removeArticleJSONSidecars(for: safeSlug)
-        try rebuildIndex()
-        try writeTrashBackup()
-        markJSONBackupNeedsRebuild()
+        do {
+            removeArticleJSONSidecars(for: safeSlug)
+            try rebuildIndex()
+            try writeTrashBackup()
+        } catch {
+            markJSONBackupNeedsRebuild()
+        }
     }
 
 
@@ -1317,10 +1342,17 @@ public actor LocalBlogStore {
         try writeArticleJSONSidecars(sourced)
     }
 
-    func writeArticleJSONSidecars(_ article: NativeArticle) throws {
+    func writeArticleJSONSidecars(_ article: NativeArticle, updatingStamp: Bool = true) throws {
         let safeSlug = try requireSafeSegment(article.slug, label: "文章 slug")
-        try writeJSON(article, to: managedArticlesURL.appendingPathComponent("\(safeSlug).json"))
-        try writeJSON(article, to: draftsURL.appendingPathComponent("\(safeSlug).json"))
+        let fileName = "\(safeSlug).json"
+        let data: Data
+        do {
+            data = try prettyJSONEncoder.encode(article)
+        } catch {
+            throw NativeStoreError.fileSystem(NativeLocalization.text("无法写入 \(fileName)：\(error.localizedDescription)"))
+        }
+        try writeEncodedJSON(data, to: managedArticlesURL.appendingPathComponent("\(safeSlug).json"), updatingStamp: false)
+        try writeEncodedJSON(data, to: draftsURL.appendingPathComponent("\(safeSlug).json"), updatingStamp: updatingStamp)
         if !FileManager.default.fileExists(atPath: articleSidecarsMarkerURL.path) {
             try Data().write(to: articleSidecarsMarkerURL, options: .atomic)
         }
@@ -1696,10 +1728,11 @@ public actor LocalBlogStore {
         return articles
     }
 
-    func allArticleSummaries() throws -> [NativeArticleSummary] {
+    func allArticleSummaries(checkingCancellation: Bool = false) throws -> [NativeArticleSummary] {
         var articles: [NativeArticleSummary] = []
         try db().query(
-            "\(articleSummarySelect) WHERE deleted_at IS NULL AND \(contentVisibility()) ORDER BY updated_at DESC"
+            "\(articleSummarySelect) WHERE deleted_at IS NULL AND \(contentVisibility()) ORDER BY updated_at DESC",
+            checkingCancellation: checkingCancellation
         ) { row in
             articles.append(try decodeArticleSummary(row))
         }
@@ -1852,15 +1885,20 @@ public actor LocalBlogStore {
         } else {
             bannerJSON = .null
         }
+        let isHTMLBody = RichArticleDocument.isHTML(article.body)
+        let plainBody = isHTMLBody ? RichArticleDocument.plainText(article.body) : nil
+        let computedWordCount = plainBody.map(NativeWritingMetrics.characterCount(ofPlainText:))
+            ?? wordCount(article.body)
         try database.execute("""
         INSERT INTO articles(
-            slug, title, body, category, excerpt, banner_json, media_json, status,
+            slug, title, body, search_body, category, excerpt, banner_json, media_json, status,
             tags_json, updated_at, published_at, word_count, page_views, deleted_at, delete_expires_at,
             properties_json, source_relative_path, source_content_hash, source_imported_at, is_private
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(slug) DO UPDATE SET
             title = excluded.title,
             body = excluded.body,
+            search_body = excluded.search_body,
             category = excluded.category,
             excerpt = excluded.excerpt,
             banner_json = excluded.banner_json,
@@ -1882,6 +1920,7 @@ public actor LocalBlogStore {
             .text(article.slug),
             .text(article.title),
             .text(article.body),
+            plainBody.map(SQLiteValue.text) ?? .null,
             .text(article.category),
             .text(article.excerpt),
             bannerJSON,
@@ -1893,7 +1932,7 @@ public actor LocalBlogStore {
             // Word count is derived from the body. Imported sidecars may contain
             // an older cached value, so recompute it in the same transaction that
             // updates the article and its other derived indexes.
-            .integer(wordCount(article.body)),
+            .integer(computedWordCount),
             .integer(article.pageViews),
             deletedAt.map(SQLiteValue.text) ?? .null,
             deleteExpiresAt.map(SQLiteValue.text) ?? .null,
@@ -1909,21 +1948,10 @@ public actor LocalBlogStore {
         try replaceShortSearchDocument(
             type: "article",
             id: article.slug,
-            source: articleSearchSource(article),
+            source: articleSearchSource(article, plainBody: plainBody),
             isActive: isActive,
             in: database
         )
-        if RichArticleDocument.isHTML(article.body) {
-            let visibleText = RichArticleDocument.plainText(article.body)
-            try database.execute(
-                "UPDATE content_search SET body = ? WHERE document_type = 'article' AND document_id = ?",
-                values: [.text(visibleText), .text(article.slug)]
-            )
-            try database.execute(
-                "UPDATE article_mention_search SET body = ? WHERE source_slug = ?",
-                values: [.text(visibleText), .text(article.slug)]
-            )
-        }
         try replaceMediaReferences(
             ownerType: "article",
             ownerID: article.slug,
@@ -2101,7 +2129,7 @@ public actor LocalBlogStore {
         )
         try db().execute("""
         DELETE FROM activity_events
-        WHERE id NOT IN (SELECT id FROM activity_events ORDER BY id DESC LIMIT 10000)
+        WHERE id < COALESCE((SELECT id FROM activity_events ORDER BY id DESC LIMIT 1 OFFSET 9999), -1)
         """)
     }
 
@@ -2128,9 +2156,11 @@ public actor LocalBlogStore {
     }
 
     private func rebuildArticleExports() throws {
-        for article in try allArticles() {
-            try writeArticleJSONSidecars(article)
+        let articles = try allArticles()
+        for article in articles {
+            try writeArticleJSONSidecars(article, updatingStamp: false)
         }
+        try writeJSONExportStamp()
         try rebuildIndex()
     }
 
@@ -2143,24 +2173,39 @@ public actor LocalBlogStore {
     private func readArticle(at url: URL) throws -> NativeArticle {
         do {
             let data = try Data(contentsOf: url)
-            return normalize(try JSONDecoder().decode(NativeArticle.self, from: data))
+            return normalize(try jsonDecoder.decode(NativeArticle.self, from: data))
         } catch {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法读取 \(url.lastPathComponent)：\(error.localizedDescription)"))
         }
     }
 
-    func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+    func writeJSON<T: Encodable>(_ value: T, to url: URL, updatingStamp: Bool = true) throws {
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            try encoder.encode(value).write(to: url, options: .atomic)
-            // This stamp lets the next process detect missing or externally
-            // modified compatibility exports using metadata only, without
-            // decoding every article body to compare it with SQLite.
-            try Data().write(to: jsonExportStampURL, options: .atomic)
+            let data = try prettyJSONEncoder.encode(value)
+            try writeEncodedJSON(data, to: url, updatingStamp: updatingStamp)
+        } catch let error as NativeStoreError {
+            throw error
         } catch {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法写入 \(url.lastPathComponent)：\(error.localizedDescription)"))
         }
+    }
+
+    private func writeEncodedJSON(_ data: Data, to url: URL, updatingStamp: Bool) throws {
+        do {
+            try data.write(to: url, options: .atomic)
+            if updatingStamp {
+                try writeJSONExportStamp()
+            }
+        } catch {
+            throw NativeStoreError.fileSystem(NativeLocalization.text("无法写入 \(url.lastPathComponent)：\(error.localizedDescription)"))
+        }
+    }
+
+    func writeJSONExportStamp() throws {
+        // This stamp lets the next process detect missing or externally
+        // modified compatibility exports using metadata only, without
+        // decoding every article body to compare it with SQLite.
+        try Data().write(to: jsonExportStampURL, options: .atomic)
     }
 
     // MARK: - Normalization and decoding
@@ -2226,8 +2271,7 @@ public actor LocalBlogStore {
     }
 
     func jsonString<T: Encodable>(_ value: T) throws -> String {
-        let encoder = JSONEncoder()
-        guard let result = String(data: try encoder.encode(value), encoding: .utf8) else {
+        guard let result = String(data: try sqlJSONEncoder.encode(value), encoding: .utf8) else {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法编码 SQLite JSON 字段"))
         }
         return result
@@ -2235,7 +2279,7 @@ public actor LocalBlogStore {
 
     func decode<T: Decodable>(_ value: String) throws -> T {
         do {
-            return try JSONDecoder().decode(T.self, from: Data(value.utf8))
+            return try jsonDecoder.decode(T.self, from: Data(value.utf8))
         } catch {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法解析 SQLite JSON 字段：\(error.localizedDescription)"))
         }

@@ -3,6 +3,8 @@ import SwiftUI
 
 enum NativeColorTheme: String, CaseIterable, Identifiable {
     case classic, forest, sand, lavender, graphite
+    case flexokiPaper, flexokiBlack, flexokiRed, flexokiOrange, flexokiYellow
+    case flexokiGreen, flexokiCyan, flexokiBlue, flexokiPurple, flexokiMagenta
 
     var id: String { rawValue }
     var title: String {
@@ -12,6 +14,16 @@ enum NativeColorTheme: String, CaseIterable, Identifiable {
         case .sand: return "暖沙棕"
         case .lavender: return "雾紫"
         case .graphite: return "石墨灰"
+        case .flexokiPaper: return "Flexoki 纸白"
+        case .flexokiBlack: return "Flexoki 墨黑"
+        case .flexokiRed: return "Flexoki 红"
+        case .flexokiOrange: return "Flexoki 橙"
+        case .flexokiYellow: return "Flexoki 黄"
+        case .flexokiGreen: return "Flexoki 绿"
+        case .flexokiCyan: return "Flexoki 青"
+        case .flexokiBlue: return "Flexoki 蓝"
+        case .flexokiPurple: return "Flexoki 紫"
+        case .flexokiMagenta: return "Flexoki 洋红"
         }
     }
     var detail: String {
@@ -21,6 +33,11 @@ enum NativeColorTheme: String, CaseIterable, Identifiable {
         case .sand: return "温暖纸色，沉稳棕调"
         case .lavender: return "淡雅紫调，轻盈柔和"
         case .graphite: return "中性灰阶，专注内容"
+        case .flexokiPaper: return "暖纸色与柔和灰阶"
+        case .flexokiBlack: return "墨色与高对比灰阶"
+        case .flexokiRed, .flexokiOrange, .flexokiYellow, .flexokiGreen,
+             .flexokiCyan, .flexokiBlue, .flexokiPurple, .flexokiMagenta:
+            return "纸白与墨黑底色，强调色随外观切换"
         }
     }
 }
@@ -79,6 +96,16 @@ struct NativeAppPalette: Equatable {
     func hex(_ role: Role) -> UInt32 {
         let dark = isDark
         switch (theme, role) {
+        case (.flexokiPaper, _): return FlexokiPalette.paper.hex(role, dark: dark)
+        case (.flexokiBlack, _): return FlexokiPalette.black.hex(role, dark: dark)
+        case (.flexokiRed, _): return FlexokiPalette.red.hex(role, dark: dark)
+        case (.flexokiOrange, _): return FlexokiPalette.orange.hex(role, dark: dark)
+        case (.flexokiYellow, _): return FlexokiPalette.yellow.hex(role, dark: dark)
+        case (.flexokiGreen, _): return FlexokiPalette.green.hex(role, dark: dark)
+        case (.flexokiCyan, _): return FlexokiPalette.cyan.hex(role, dark: dark)
+        case (.flexokiBlue, _): return FlexokiPalette.blue.hex(role, dark: dark)
+        case (.flexokiPurple, _): return FlexokiPalette.purple.hex(role, dark: dark)
+        case (.flexokiMagenta, _): return FlexokiPalette.magenta.hex(role, dark: dark)
         case (.classic, .accent): return dark ? 0x8ABCF8 : 0x3976CF
         case (.classic, .button): return dark ? 0x3263A0 : 0x3976CF
         case (.classic, .accentSoft): return dark ? 0x243D5A : 0xE8F1FC

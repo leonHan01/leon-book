@@ -91,12 +91,15 @@ extension LocalBlogStore {
                     in: db()
                 )
             }
-            if let restored = try storedArticle(withSlug: safeKey) {
-                try? writeArticleSidecars(restored)
+            do {
+                if let restored = try storedArticle(withSlug: safeKey) {
+                    try writeArticleSidecars(restored)
+                }
+                try rebuildIndex()
+                try writeTrashBackup()
+            } catch {
+                markJSONBackupNeedsRebuild()
             }
-            try rebuildIndex()
-            try writeTrashBackup()
-            markJSONBackupNeedsRebuild()
         case .moment:
             guard let restoring = try moment(withID: safeKey, includingDeleted: true),
                   permitsContent(isPrivate: restoring.isPrivate) else {

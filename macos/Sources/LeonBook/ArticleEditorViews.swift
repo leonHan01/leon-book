@@ -567,7 +567,8 @@ struct ArticleEditorView: View {
     }
 
     private var editorHeader: some View {
-        HStack(spacing: 12) {
+        let saveUnavailable = !model.storageReady || model.commandContext.isBusy || model.isMarkdownSourceReadOnly
+        return HStack(spacing: 12) {
             ArticleActionIcon(kind: .writing)
                 .foregroundStyle(appPalette.accent)
 
@@ -643,12 +644,10 @@ struct ArticleEditorView: View {
                         modeMenuButton(.focus, shortcut: "2")
                     }
 
-                    Button {
-                        model.executeCommand(.saveDraft)
-                    } label: {
-                        Label(LocalizedStringKey(model.isSaving ? "保存中…" : "保存草稿"), nativeIcon: "tray.and.arrow.down")
+                    if model.editor.status == .published {
+                        Button("转为草稿", nativeIcon: "tray.and.arrow.down") { model.executeCommand(.saveDraft) }
+                            .disabled(saveUnavailable)
                     }
-                    .disabled(model.isSaving || model.isMarkdownSourceReadOnly)
 
                     Button {
                         model.refreshArticleHistory()
@@ -706,14 +705,19 @@ struct ArticleEditorView: View {
                 .menuIndicator(.hidden)
                 .tint(appPalette.textSecondary)
                 .fixedSize()
-                .help("切换编辑视图、保存草稿或打开更多页面操作")
+                .help("页面操作")
             }
 
+            if model.editor.status == .draft {
+                Button("保存草稿") { model.executeCommand(.saveDraft) }
+                    .buttonStyle(.bordered)
+                    .disabled(saveUnavailable)
+            }
             Button {
                 model.executeCommand(.publishArticle)
             } label: {
                 Label {
-                    Text("发布")
+                    Text(LocalizedStringKey(model.editor.status == .published ? "更新文章" : "发布"))
                         .font(.system(size: 12, weight: .medium))
                 } icon: {
                     ArticleActionIcon(kind: .publish)
@@ -721,7 +725,7 @@ struct ArticleEditorView: View {
                 .padding(.horizontal, 4)
             }
             .nativePrimaryButton()
-            .disabled(model.isSaving || model.isMarkdownSourceReadOnly)
+            .disabled(!model.isPublishingModuleEnabled || saveUnavailable)
         }
         .controlSize(.regular)
         .padding(.horizontal, ArticleEditorLayout.contentInset)
@@ -1130,11 +1134,15 @@ struct ArticleEditorView: View {
         }
     }
 
+    private static let chineseAutosaveDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh-Hans")
+        formatter.dateFormat = "yyyy年M月d日"
+        return formatter
+    }()
+
     private func localizedAutosaveDate(_ value: String) -> String {
-        let chineseFormatter = DateFormatter()
-        chineseFormatter.locale = Locale(identifier: "zh-Hans")
-        chineseFormatter.dateFormat = "yyyy年M月d日"
-        guard let date = chineseFormatter.date(from: value) else { return value }
+        guard let date = Self.chineseAutosaveDateFormatter.date(from: value) else { return value }
         return date.formatted(.dateTime.year().month(.wide).day().locale(locale))
     }
 

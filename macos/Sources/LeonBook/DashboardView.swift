@@ -46,7 +46,7 @@ struct DashboardView: View {
                                 Text("把首页布置成你喜欢的样子").font(.headline)
                                 Text("从文字、图片、音乐或一份待办清单开始。")
                                     .foregroundStyle(.secondary)
-                                Button("添加第一个模块") { beginAdding() }
+                                Button("添加第一个模块") { showsModulePicker = true }
                                     .nativePrimaryButton().disabled(!model.canEditDashboard)
                             }
                             .frame(maxWidth: .infinity, minHeight: 280)
@@ -63,15 +63,18 @@ struct DashboardView: View {
         .background(appPalette.canvas)
         .sheet(isPresented: $showsModulePicker) {
             DashboardModulePicker { kind in
-                editing.draft?.modules.append(NativeDashboardModule(kind: kind))
                 showsModulePicker = false
+                guard model.canEditDashboard, document.modules.count < 100 else { return }
+                var draft = document
+                draft.modules.append(NativeDashboardModule(kind: kind))
+                editing.draft = draft
             }
         }
         .sheet(item: $selectedModule) { module in
             DashboardModuleEditor(model: model, module: module) { editing.update($0) }
         }
         .task(id: model.storageReady) {
-            if !model.isDashboardLoaded { await model.reloadDashboard() }
+            model.ensureDashboardLoaded()
         }
         .onChange(of: activeDrag?.sessionID) { sessionID in
             if sessionID == nil { dragPreviews.clear() }
@@ -109,7 +112,7 @@ struct DashboardView: View {
                     } label: { Label("编辑首页", nativeIcon: "slider.horizontal.3") }
                     .disabled(!model.canEditDashboard)
                 }
-                Button { beginAdding() } label: { Label("添加模块", nativeIcon: "plus") }
+                Button { showsModulePicker = true } label: { Label("添加模块", nativeIcon: "plus") }
                     .disabled(!model.canEditDashboard || document.modules.count >= 100)
             }
             if isEditing {
@@ -228,7 +231,7 @@ struct DashboardView: View {
                 GeometryReader { geometry in
                     Text(NativeLocalization.text("\(metrics.columns(for: module.preferredColumnSpan))/12 列 · \(Int(geometry.size.height)) 点"))
                         .font(.caption.monospacedDigit()).padding(.horizontal, 10).padding(.vertical, 5)
-                        .foregroundStyle(.white).background(appPalette.accent, in: Capsule())
+                        .foregroundStyle(.white).background(appPalette.buttonBlue, in: Capsule())
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .padding(.trailing, 12).offset(y: -14)
                 }
@@ -239,7 +242,7 @@ struct DashboardView: View {
             if dropTargetID == module.id {
                 Text("松开以调整位置").font(.caption.weight(.medium))
                     .padding(.horizontal, 10).padding(.vertical, 4)
-                    .foregroundStyle(.white).background(appPalette.accent, in: Capsule())
+                    .foregroundStyle(.white).background(appPalette.buttonBlue, in: Capsule())
                     .offset(y: 9).allowsHitTesting(false)
             }
         }
@@ -334,10 +337,6 @@ struct DashboardView: View {
         .disabled(model.isSavingDashboard)
     }
 
-    private func beginAdding() {
-        if editing.draft == nil { editing.draft = model.dashboard }
-        showsModulePicker = true
-    }
 }
 
 private struct DashboardModulePicker: View {

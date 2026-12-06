@@ -6,6 +6,7 @@ import { createServer as createHTTPSServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { gzipSync } from 'node:zlib';
 import { openAttachment } from './attachments.js';
 import { deviceRegistry } from './devices.js';
 import { operationID, readUpload } from './uploads.js';
@@ -90,8 +91,9 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
   const token = allowLegacyToken ? randomBytes(32).toString('base64url') : null;
   const journal = new DatabaseSync(databasePath);
   journal.exec(`
+    PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 3000;
-    PRAGMA synchronous = FULL;
+    PRAGMA synchronous = NORMAL;
     CREATE TABLE IF NOT EXISTS mobile_operations (
       workspace TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL,
       response TEXT, generation TEXT, PRIMARY KEY (workspace, id)
@@ -107,6 +109,16 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
   const select = journal.prepare('SELECT fingerprint, response, generation FROM mobile_operations WHERE workspace = ? AND id = ?');
   const finish = journal.prepare('UPDATE mobile_operations SET response = ? WHERE workspace = ? AND id = ?');
   const remove = journal.prepare('DELETE FROM mobile_operations WHERE workspace = ? AND id = ?');
+  const pruneOperations = journal.prepare(`
+    DELETE FROM mobile_operations
+    WHERE workspace = ? AND response IS NOT NULL
+      AND rowid < COALESCE((
+        SELECT rowid FROM mobile_operations
+        WHERE workspace = ? AND response IS NOT NULL
+        ORDER BY rowid DESC LIMIT 1 OFFSET 1999
+      ), -1)
+  `);
+  let completedPushCount = 0;
   let busy = false;
   const inFlight = new Set();
 
@@ -177,6 +189,10 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
       result = unknown;
     }
     finish.run(JSON.stringify(result), workspaceID, id);
+    completedPushCount += 1;
+    if (completedPushCount % 100 === 0) {
+      pruneOperations.run(workspaceID, workspaceID);
+    }
     return generation !== await getGeneration() ? restored : result;
   }
 
@@ -201,7 +217,19 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
       return;
     }
     if (req.method !== 'POST') { res.writeHead(405).end(); return; }
-    const send = (status, response) => res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(response));
+    const acceptsGzip = /\bgzip\b/i.test(req.headers['accept-encoding'] ?? '');
+    const send = (status, response) => {
+      const payload = Buffer.from(JSON.stringify(response), 'utf8');
+      const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+      if (acceptsGzip && payload.length >= 2048) {
+        const compressed = gzipSync(payload, { level: 1 });
+        headers['Content-Encoding'] = 'gzip';
+        headers['Vary'] = origin ? 'Origin, Accept-Encoding' : 'Accept-Encoding';
+        res.writeHead(status, headers).end(compressed);
+        return;
+      }
+      res.writeHead(status, headers).end(payload);
+    };
     if (pairing) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') { res.writeHead(415).end(); return; }
       const input = await readBody(req, 4096);
@@ -215,8 +243,6 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
       (authorization?.startsWith('Bearer ') && devices.accepts(authorization.slice(7)));
     if (!canSync()) { res.writeHead(401).end(); return; }
     if (multipart) {
-      if (busy) { req.resume(); send(503, { error: { code: 'busy' } }); return; }
-      busy = true;
       let directory;
       try {
         directory = await mkdtemp(join(tmpdir(), 'leonbook-upload-'));
@@ -227,12 +253,18 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
           send(200, { error: { code: staged.error, message: messages[staged.error] } });
         } else if (staged.metadata.workspaceID !== workspaceID) {
           send(400, invalid('请检查配对工作区。'));
+        } else if (busy) {
+          send(503, { error: { code: 'busy' } });
         } else {
-          const response = await push(staged.metadata, staged.files);
-          send(response ? 200 : 503, response ?? { error: { code: 'busy' } });
+          busy = true;
+          try {
+            const response = await push(staged.metadata, staged.files);
+            send(response ? 200 : 503, response ?? { error: { code: 'busy' } });
+          } finally {
+            busy = false;
+          }
         }
       } finally {
-        busy = false;
         if (directory) await rm(directory, { recursive: true, force: true });
       }
       return;
@@ -274,11 +306,42 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
     if (attachment.status !== 200) { res.writeHead(attachment.status).end(); return; }
     const { handle, size, contentType } = attachment;
     try {
-      res.writeHead(200, {
-        'Content-Type': contentType, 'Content-Length': size, 'Content-Disposition': 'attachment',
-      });
-      if (size === 0) { res.end(); return; }
-      await pipeline(handle.createReadStream({ autoClose: false, start: 0, end: size - 1 }), res);
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      let start = 0;
+      let end = size > 0 ? size - 1 : 0;
+      let partial = false;
+      if (rangeHeader.toLowerCase().startsWith('bytes=') && !rangeHeader.includes(',')) {
+        const [rawStart, rawEnd] = rangeHeader.slice(6).split('-', 2);
+        if (rawStart === '' && /^\d+$/.test(rawEnd)) {
+          const suffix = Number(rawEnd);
+          if (suffix <= 0 || size === 0) {
+            res.writeHead(416, { 'Content-Range': `bytes */${size}` }).end();
+            return;
+          }
+          start = Math.max(0, size - suffix);
+          end = size - 1;
+          partial = true;
+        } else if (/^\d+$/.test(rawStart) && (rawEnd === '' || /^\d+$/.test(rawEnd))) {
+          start = Number(rawStart);
+          end = rawEnd === '' ? size - 1 : Math.min(size - 1, Number(rawEnd));
+          if (start >= size || end < start) {
+            res.writeHead(416, { 'Content-Range': `bytes */${size}` }).end();
+            return;
+          }
+          partial = true;
+        }
+      }
+      const length = size === 0 ? 0 : end - start + 1;
+      const headers = {
+        'Content-Type': contentType,
+        'Content-Length': length,
+        'Content-Disposition': 'attachment',
+        'Accept-Ranges': 'bytes',
+      };
+      if (partial) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+      res.writeHead(partial ? 206 : 200, headers);
+      if (length === 0) { res.end(); return; }
+      await pipeline(handle.createReadStream({ autoClose: false, start, end }), res);
     } finally { await handle.close(); }
   }
 

@@ -91,17 +91,41 @@ struct NativeDashboardHeightRowsKey: LayoutValueKey { static let defaultValue: I
 /// A single Layout keeps each module's identity when it wraps into another row.
 /// Nested row ForEach views would recreate players and interrupt resize gestures.
 struct NativeDashboardGridLayout: Layout {
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct Cache {
+        var width: CGFloat?
+        var frames: [CGRect] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.width = nil
+        cache.frames = []
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let width = proposal.width ?? 1_080
-        let frames = frames(width: width, subviews: subviews)
+        let frames = resolvedFrames(width: width, subviews: subviews, cache: &cache)
         return CGSize(width: width, height: frames.map(\.maxY).max() ?? 0)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (subview, frame) in zip(subviews, frames(width: bounds.width, subviews: subviews)) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        for (subview, frame) in zip(subviews, resolvedFrames(width: bounds.width, subviews: subviews, cache: &cache)) {
             subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
                           anchor: .topLeading, proposal: ProposedViewSize(frame.size))
         }
+    }
+
+    private func resolvedFrames(width: CGFloat, subviews: Subviews, cache: inout Cache) -> [CGRect] {
+        if cache.width == width, cache.frames.count == subviews.count {
+            return cache.frames
+        }
+        let computed = frames(width: width, subviews: subviews)
+        cache.width = width
+        cache.frames = computed
+        return computed
     }
 
     private func frames(width: CGFloat, subviews: Subviews) -> [CGRect] {

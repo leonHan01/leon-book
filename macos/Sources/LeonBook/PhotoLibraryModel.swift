@@ -26,11 +26,12 @@ final class NativePhotoLibraryModel: ObservableObject {
     @Published private(set) var isProjecting = false
     @Published private(set) var visiblePhotos: [NativeLibraryPhoto] = []
     @Published var errorMessage: String?
+    @Published private(set) var lastAction: String?
     @Published var scope: NativePhotoScope = .all {
         didSet { if scope != oldValue { rebuildProjection() } }
     }
     @Published var search = "" {
-        didSet { if search != oldValue { rebuildProjection() } }
+        didSet { if search != oldValue { rebuildProjection(clearResults: false, debounce: !search.isEmpty) } }
     }
     @Published var sort: NativePhotoSort = .newest {
         didSet { if sort != oldValue { rebuildProjection(clearResults: false) } }
@@ -52,7 +53,11 @@ final class NativePhotoLibraryModel: ObservableObject {
         albumCounts[albumID, default: 0]
     }
 
-    private func rebuildProjection(clearResults: Bool = true) {
+    private func albumName(_ id: String?) -> String {
+        albums.first { $0.id == id }?.name ?? NativeLocalization.text("未分类")
+    }
+
+    private func rebuildProjection(clearResults: Bool = true, debounce: Bool = false) {
         projectionTask?.cancel()
         if clearResults || photos.isEmpty { visiblePhotos = [] }
         isProjecting = !photos.isEmpty
@@ -60,10 +65,20 @@ final class NativePhotoLibraryModel: ObservableObject {
             projectionTask = nil
             return
         }
-        let worker = Task.detached(priority: .userInitiated) { [photos, scope, search, sort] in
-            try? NativePhotoLibraryProjection.photos(photos, scope: scope, search: search, sort: sort)
-        }
+        let snapshotPhotos = photos
+        let snapshotScope = scope
+        let snapshotSearch = search
+        let snapshotSort = sort
         projectionTask = Task { [weak self] in
+            if debounce {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let worker = Task.detached(priority: .userInitiated) {
+                try? NativePhotoLibraryProjection.photos(
+                    snapshotPhotos, scope: snapshotScope, search: snapshotSearch, sort: snapshotSort
+                )
+            }
             let result = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
@@ -165,7 +180,7 @@ final class NativePhotoLibraryModel: ObservableObject {
                 }
                 let media = self.photos.filter { ids.contains($0.id) }.map(\.media)
                 guard media.count == ids.count else { throw NativeStoreError.notFound }
-                try await self.store.movePhotos(media, toAlbum: albumID)
+                try await self.movePhotos(media, to: albumID)
             } else {
                 var urls: [URL] = []
                 for provider in fileProviders {
@@ -175,7 +190,7 @@ final class NativePhotoLibraryModel: ObservableObject {
                     }
                     if !urls.contains(url) { urls.append(url) }
                 }
-                try await self.store.importLibraryPhotos(urls, toAlbum: albumID)
+                try await self.importLibraryPhotos(urls, to: albumID)
             }
             onChange()
             self.selection = []
@@ -194,7 +209,7 @@ final class NativePhotoLibraryModel: ObservableObject {
         let urls = panel.urls, albumID = scope.albumID
         Task {
             await perform {
-                try await self.store.importLibraryPhotos(urls, toAlbum: albumID)
+                try await self.importLibraryPhotos(urls, to: albumID)
                 onChange()
                 try await self.reload()
             }
@@ -232,9 +247,9 @@ final class NativePhotoLibraryModel: ObservableObject {
         let alert = NSAlert()
         alert.messageText = NativeLocalization.text("删除相册“\(album.name)”？")
         alert.informativeText = NativeLocalization.text("相册内的图片会回到“未分类”，图片文件和文章引用会保留。")
-        alert.addButton(withTitle: NativeLocalization.text("删除相册"))
         alert.addButton(withTitle: NativeLocalization.text("取消"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: NativeLocalization.text("删除相册")).hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         Task {
             await perform {
                 try await self.store.deletePhotoAlbum(id: album.id)
@@ -247,7 +262,7 @@ final class NativePhotoLibraryModel: ObservableObject {
     func move(_ media: [NativeMedia], to albumID: String?, onChange: @escaping () -> Void) {
         Task {
             await perform {
-                try await self.store.movePhotos(media, toAlbum: albumID)
+                try await self.movePhotos(media, to: albumID)
                 onChange()
                 self.selection = []
                 let ids = Set(self.photos.map(\.id))
@@ -256,9 +271,20 @@ final class NativePhotoLibraryModel: ObservableObject {
         }
     }
 
+    private func movePhotos(_ media: [NativeMedia], to albumID: String?) async throws {
+        try await store.movePhotos(media, toAlbum: albumID)
+        lastAction = NativeLocalization.text("已将 \(media.count) 张图片移到「\(albumName(albumID))」。")
+    }
+
+    private func importLibraryPhotos(_ urls: [URL], to albumID: String?) async throws {
+        try await store.importLibraryPhotos(urls, toAlbum: albumID)
+        lastAction = NativeLocalization.text("已导入 \(urls.count) 张图片到「\(albumName(albumID))」。")
+    }
+
     private func perform(_ operation: () async throws -> Void) async {
         guard !isBusy else { return }
         isBusy = true
+        lastAction = nil
         errorMessage = nil
         defer { isBusy = false }
         do { try await operation() }

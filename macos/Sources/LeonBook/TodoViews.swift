@@ -13,39 +13,65 @@ struct TodoListView: View {
         _todoSession = ObservedObject(wrappedValue: model.todoSessionStore)
     }
     @State private var emailContent: EmailContent?
+    @State private var today = TodoDay.string(from: Date())
     @FocusState private var quickEntryFocused: Bool
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let today = TodoDay.string(from: context.date)
-            let projection = TodoListProjection(items: model.todoSession.items, filter: model.todoSession.filter, search: model.todoSession.search, today: today)
-            VStack(spacing: 0) {
-                header(projection)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        summary(projection)
-                        quickEntry
-                        filters
-                        list(projection, today: today)
+        let projection = TodoListProjection(items: model.todoSession.items, filter: model.todoSession.filter, search: model.todoSession.search, today: today)
+        VStack(spacing: 0) {
+            header(projection)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    summary(projection)
+                    TodoQuickEntryBar(
+                        canWriteTodos: model.canWriteTodos,
+                        externalTitle: todoSession.state.quickTitle,
+                        isFocused: $quickEntryFocused,
+                        onSubmit: { title in
+                            todoSession.state.quickTitle = title
+                            return await model.addQuickTodo()
+                        }
+                    )
+                    if let created = model.todoSession.hiddenCreation {
+                        HStack {
+                            Label(NativeLocalization.text("已添加「\(created.title)」，当前筛选未显示。"), nativeIcon: "checkmark.circle")
+                                .lineLimit(2)
+                            Spacer()
+                            Button("显示全部待办") {
+                                model.todoSession.search = ""
+                                model.todoSession.filter = .all
+                            }
+                        }
+                        .font(.callout)
                     }
-                    .padding(24)
-                    .frame(maxWidth: 1100)
-                    .frame(maxWidth: .infinity)
+                    filters
+                    list(projection, today: today)
                 }
-                if let deleted = model.todoSession.lastDeleted {
-                    HStack(spacing: 10) {
-                        NativeIcon.image("trash").foregroundStyle(.secondary)
-                        Text(NativeLocalization.text("已删除：\(deleted.title)")).lineLimit(1)
-                        Spacer()
-                        Button("撤销删除") { Task { _ = await model.undoTodoDeletion() } }
-                            .disabled(!model.canWriteTodos)
-                        Button { model.todoSession.lastDeleted = nil } label: { NativeIcon.image("xmark") }
-                            .buttonStyle(.plain).help("关闭")
-                    }
-                    .font(.callout).padding(14).background(appPalette.surface)
-                }
+                .padding(24)
+                .frame(maxWidth: 1100)
+                .frame(maxWidth: .infinity)
             }
-            .background(appPalette.canvas)
+            if let deleted = model.todoSession.lastDeleted {
+                HStack(spacing: 10) {
+                    NativeIcon.image("trash").foregroundStyle(.secondary)
+                    Text(NativeLocalization.text("已删除：\(deleted.title)")).lineLimit(1)
+                    Spacer()
+                    Button("撤销删除") { Task { _ = await model.undoTodoDeletion() } }
+                        .disabled(!model.canWriteTodos)
+                    Button { model.todoSession.lastDeleted = nil } label: { NativeIcon.image("xmark") }
+                        .buttonStyle(.plain).help("关闭")
+                }
+                .font(.callout).padding(14).background(appPalette.surface)
+            }
+        }
+        .background(appPalette.canvas)
+        .onAppear {
+            let current = TodoDay.string(from: Date())
+            if today != current { today = current }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            let current = TodoDay.string(from: Date())
+            if today != current { today = current }
         }
         .sheet(item: $composer) { context in
             TodoEditorSheet(model: model, context: context)
@@ -57,6 +83,9 @@ struct TodoListView: View {
             if composer == nil { quickEntryFocused = true }
         }
         .onChange(of: model.todoSession.focusRequest) { _ in quickEntryFocused = true }
+        .onChange(of: model.todoSession.filter) { _ in model.todoSession.hiddenCreation = nil }
+        .onChange(of: model.todoSession.search) { _ in model.todoSession.hiddenCreation = nil }
+        .onDisappear { model.todoSession.hiddenCreation = nil }
         .onChange(of: model.workspaceGeneration) { _ in composer = nil; emailContent = nil }
     }
 
@@ -116,27 +145,6 @@ struct TodoListView: View {
         .buttonStyle(.plain)
     }
 
-    private var quickEntry: some View {
-        HStack(spacing: 12) {
-            NativeIcon.image("plus.circle", size: 18).foregroundStyle(appPalette.blue)
-            TextField("添加待办，按回车保存", text: $todoSession.state.quickTitle)
-                .textFieldStyle(.plain).focused($quickEntryFocused)
-                .onSubmit { addQuickTodo() }
-            Button("添加") { addQuickTodo() }
-                .nativePrimaryButton()
-                .disabled(!model.canWriteTodos || todoSession.state.quickTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-        .padding(14).background(appPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(quickEntryFocused ? appPalette.blue.opacity(0.65) : appPalette.border, lineWidth: 1))
-    }
-
-    private func addQuickTodo() {
-        guard model.canWriteTodos else { return }
-        Task {
-            if await model.addQuickTodo() { quickEntryFocused = true }
-        }
-    }
-
     private var filters: some View {
         HStack(spacing: 18) {
             Picker("待办筛选", selection: $todoSession.state.filter) {
@@ -173,6 +181,12 @@ struct TodoListView: View {
                 Text(LocalizedStringKey(model.todoSession.items.isEmpty ? "开始第一项待办" : "没有匹配的待办")).font(.headline)
                 Text(LocalizedStringKey(model.todoSession.items.isEmpty ? "在上方输入任务，按回车添加。" : "试试其他筛选条件或搜索关键词。"))
                     .font(.callout).foregroundStyle(.secondary)
+                if !model.todoSession.items.isEmpty {
+                    Button("清除筛选") {
+                        todoSession.state.search = ""
+                        todoSession.state.filter = .all
+                    }
+                }
             }
             .frame(maxWidth: .infinity).padding(.vertical, 65)
             .background(appPalette.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -321,6 +335,58 @@ private struct TodoEditorSheet: View {
                 if context.item == nil, model.todoSession.quickTitle == context.draft.title { model.todoSession.quickTitle = "" }
                 dismiss()
             } else { validationMessage = model.errorMessage }
+        }
+    }
+}
+
+private struct TodoQuickEntryBar: View {
+    @Environment(\.nativeAppPalette) private var appPalette
+
+    let canWriteTodos: Bool
+    let externalTitle: String
+    var isFocused: FocusState<Bool>.Binding
+    let onSubmit: (String) async -> Bool
+    @State private var title: String
+
+    init(
+        canWriteTodos: Bool,
+        externalTitle: String,
+        isFocused: FocusState<Bool>.Binding,
+        onSubmit: @escaping (String) async -> Bool
+    ) {
+        self.canWriteTodos = canWriteTodos
+        self.externalTitle = externalTitle
+        self.isFocused = isFocused
+        self.onSubmit = onSubmit
+        _title = State(initialValue: externalTitle)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            NativeIcon.image("plus.circle", size: 18).foregroundStyle(appPalette.blue)
+            TextField("添加待办，按回车保存", text: $title)
+                .textFieldStyle(.plain).focused(isFocused)
+                .onSubmit { submit() }
+            Button("添加") { submit() }
+                .nativePrimaryButton()
+                .disabled(!canWriteTodos || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(14).background(appPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(isFocused.wrappedValue ? appPalette.blue.opacity(0.65) : appPalette.border, lineWidth: 1))
+        .onChange(of: externalTitle) { updated in
+            if updated.isEmpty && !title.isEmpty { title = "" }
+        }
+    }
+
+    private func submit() {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canWriteTodos, !trimmed.isEmpty else { return }
+        let draft = title
+        Task {
+            if await onSubmit(draft) {
+                title = ""
+                isFocused.wrappedValue = true
+            }
         }
     }
 }

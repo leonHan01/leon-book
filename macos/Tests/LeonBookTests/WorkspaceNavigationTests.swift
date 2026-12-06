@@ -380,6 +380,55 @@ final class WorkspaceNavigationTests {
     }
 
     @MainActor
+    func testDashboardStartupDefersArticleDirectoryAndGraph() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("leon-lazy-library-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let userStore = UserWorkspaceStore(rootURL: root)
+        let workspace = try await userStore.prepare()
+        let seedStore = LocalBlogStore(rootURL: workspace.workspaceURL)
+        let article = try await seedStore.saveArticle(NativeSaveArticle(
+            banner: nil, body: "Dashboard fixture", category: "Notes", excerpt: "", media: [],
+            slug: "dashboard-fixture", status: .published, tags: [], title: "Dashboard fixture", expectedUpdatedAt: nil
+        ))
+        await seedStore.closeForRestore()
+        await userStore.closeForRestore()
+
+        let scope = "DashboardStartup.\(UUID())"
+        let defaults = UserDefaults(suiteName: scope)!
+        defer { defaults.removePersistentDomain(forName: scope) }
+        let model = NativeAppModel(navigationScopeID: scope, startsAutomatically: false)
+        model.firstPartyModuleRuntime = NativeFirstPartyModules.loadRuntime(defaults: defaults)
+        try await model.connect(to: root)
+        await model.workspaceAncillaryLoadTask?.value
+        guard model.isDashboardLoaded, model.articles.map(\.slug) == [article.slug] else {
+            throw WorkspaceNavigationFailure(description: "startup must provide the dashboard and its article summaries")
+        }
+        guard model.workspaceResources.isEmpty, model.articleGraph.nodes.isEmpty else {
+            throw WorkspaceNavigationFailure(description: "startup populated the article directory or graph before either was requested")
+        }
+
+        model.section = .articles
+        for task in Array(model.ancillaryDomainTasks.values) { await task.value }
+        guard model.workspaceResourceID(articleSlug: article.slug) != nil, model.articleGraph.nodes.isEmpty else {
+            throw WorkspaceNavigationFailure(description: "opening Articles must load its directory without loading the graph")
+        }
+
+        model.openKnowledgeGraph()
+        await model.knowledgeGraphTask?.value
+        guard model.articleGraph.nodes.map(\.slug) == [article.slug] else {
+            throw WorkspaceNavigationFailure(description: "opening the graph must populate its indexed article nodes")
+        }
+
+        let otherWorkspace = try await model.userWorkspaces.createUser(named: "Second workspace")
+        try await model.loadWorkspace(otherWorkspace)
+        await model.workspaceAncillaryLoadTask?.value
+        guard model.isDashboardLoaded, model.articles.isEmpty,
+              model.workspaceResources.isEmpty, model.articleGraph.nodes.isEmpty else {
+            throw WorkspaceNavigationFailure(description: "switching workspaces must show the new dashboard without retaining the previous directory or graph")
+        }
+    }
+
+    @MainActor
     func testFirstDashboardTodoModuleLoadsExistingTodos() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("leon-dashboard-todos-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -510,12 +559,13 @@ final class WorkspaceNavigationTests {
             model.totalMomentCount = 0
             switched = true
         }
-        guard let operation = model.restoreTrash(item) else {
+        var showedRestoreFeedback = false
+        guard let operation = model.restoreTrash(item, onRestored: { showedRestoreFeedback = true }) else {
             throw WorkspaceNavigationFailure(description: "the restore operation did not start")
         }
         await operation.value
         let restored = try await oldStore.getMoment(id: restoring.id)
-        guard switched, restored.id == restoring.id,
+        guard switched, restored.id == restoring.id, !showedRestoreFeedback,
               model.trashItems.isEmpty, !model.loadedAncillaryDomains.contains(.trash),
               model.totalMomentCount == 0, model.availableMomentMonths.isEmpty else {
             throw WorkspaceNavigationFailure(description: "an old restore published data after switching workspaces")

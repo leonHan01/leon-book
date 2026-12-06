@@ -294,6 +294,10 @@ struct NativeArticleLibraryProjection: @unchecked Sendable {
         self.articleIndexBySlug = articleIndexBySlug
     }
 
+    var linkCollection: NativeArticleLinkCollection {
+        NativeArticleLinkCollection(articles: articles, identityIndex: linkIdentityIndex)
+    }
+
     func resolveArticleLink(_ reference: String) -> NativeArticleSummary? {
         linkIdentityIndex.resolve(reference)
     }

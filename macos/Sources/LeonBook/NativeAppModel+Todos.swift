@@ -11,6 +11,7 @@ struct NativeTodoSession {
     var isSaving = false
     var hasLoaded = false
     var lastDeleted: TodoItem?
+    var hiddenCreation: TodoItem?
     var focusRequest = UUID()
 }
 
@@ -83,6 +84,7 @@ extension NativeAppModel {
         todoSession.isLoading = false
         todoSession.hasLoaded = false
         todoSession.lastDeleted = nil
+        todoSession.hiddenCreation = nil
         if section == .todos { section = .dashboard }
     }
 
@@ -97,6 +99,12 @@ extension NativeAppModel {
             guard workspace == workspaceGeneration else { return false }
             todoSession.items.removeAll { $0.id == item.id }
             if item.deletedAt == nil { todoSession.items.append(item) }
+            todoSession.hiddenCreation = nil
+            if event == "todo.created" {
+                let visible = TodoListProjection(items: [item], filter: todoSession.filter,
+                                                 search: todoSession.search, today: TodoDay.string(from: Date()))
+                if visible.items.isEmpty { todoSession.hiddenCreation = item }
+            }
             if event == "todo.deleted" { todoSession.lastDeleted = item }
             if event == "todo.restored" { todoSession.lastDeleted = nil }
             todoSession.hasLoaded = true

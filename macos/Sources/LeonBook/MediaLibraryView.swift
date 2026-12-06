@@ -10,10 +10,12 @@ struct NativeMediaLibraryView: View {
     @State private var playing: NativeLibraryMedia?
     @State private var editingIntroduction: NativeLibraryMedia?
     @State private var isDropTargeted = false
+    @State private var searchInput: String
 
     init(model: NativeAppModel) {
         self.model = model
         library = model.mediaLibrary
+        _searchInput = State(initialValue: model.mediaLibrary.search)
     }
 
     var body: some View {
@@ -45,13 +47,28 @@ struct NativeMediaLibraryView: View {
             HStack {
                 Text(NativeLocalization.text("\(items.count) 个文件")).foregroundStyle(.secondary)
                 Spacer()
-                Text("点击卡片播放 · 支持从 Finder 拖入文件").foregroundStyle(.secondary)
+                if let action = library.lastAction {
+                    Label(action, nativeIcon: "checkmark.circle").lineLimit(1).help(action)
+                } else {
+                    Text("点击卡片播放 · 支持从 Finder 拖入文件").foregroundStyle(.secondary)
+                }
             }
             .font(.caption)
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
         }
         .task { await library.load() }
+        .task(id: searchInput) {
+            guard searchInput != library.search else { return }
+            if !searchInput.isEmpty {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            library.search = searchInput
+        }
+        .onChange(of: library.search) { updated in
+            if searchInput != updated { searchInput = updated }
+        }
         .sheet(item: $playing) { item in
             NativeMediaLibraryPlaybackView(item: item, library: library, onChange: changed)
         }
@@ -70,12 +87,16 @@ struct NativeMediaLibraryView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(library.title).font(.title2.weight(.semibold))
+                    Text(library.title).font(.title2.weight(.semibold)).lineLimit(1).help(library.title)
                     Text("集中浏览和播放本地视频、音乐与录音")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 if library.isBusy { ProgressView().controlSize(.small) }
+                if let group = library.groups.first(where: { $0.id == library.scope.groupID }) {
+                    Menu("管理分组") { MediaGroupActions(library: library, group: group, onChange: changed) }
+                        .fixedSize().disabled(library.isBusy)
+                }
                 Button { Task { await library.load() } } label: { NativeIcon.image("arrow.clockwise") }
                     .help("刷新影音库").accessibilityLabel("刷新影音库")
                     .disabled(library.isBusy)
@@ -91,7 +112,7 @@ struct NativeMediaLibraryView: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 300)
                 Spacer(minLength: 0)
-                TextField("搜索名称或介绍", text: $library.search)
+                TextField("搜索名称或介绍", text: $searchInput)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 260)
                 Picker("排序", selection: $library.sort) {
@@ -108,15 +129,19 @@ struct NativeMediaLibraryView: View {
         VStack(spacing: 14) {
             if library.isBusy {
                 ProgressView("正在读取影音库…")
+            } else if library.itemCount(in: library.scope) > 0 {
+                NativeIcon.image("magnifyingglass", size: 48)
+                Text("没有匹配的影音文件").font(.headline)
+                Button("清除筛选") {
+                    library.search = ""
+                    library.filter = .all
+                }
             } else {
-                NativeIcon.image(library.search.isEmpty ? "play.rectangle.on.rectangle" : "magnifyingglass", size: 48)
-                Text(LocalizedStringKey(library.search.isEmpty ? "这里还没有影音文件" : "没有匹配的影音文件"))
-                    .font(.headline)
+                NativeIcon.image("play.rectangle.on.rectangle", size: 48)
+                Text("这里还没有影音文件").font(.headline)
                 Text("导入 MP4、MOV 视频或 MP3、M4A、WAV 等音频，也可以从 Finder 拖入。")
                     .font(.callout).multilineTextAlignment(.center)
-                if library.search.isEmpty {
-                    Button("导入影音") { library.importFiles(onChange: changed) }
-                }
+                Button("导入影音") { library.importFiles(onChange: changed) }
             }
         }
         .foregroundStyle(.secondary)
@@ -210,10 +235,8 @@ private struct NativeMediaLibraryThumbnail: View {
     var body: some View {
         ZStack {
             if let poster {
-                GeometryReader { geometry in
-                    Image(nsImage: poster).resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-                }
+                Image(nsImage: poster).resizable().scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             } else {
                 LinearGradient(colors: [Color.accentColor.opacity(0.12), appPalette.surfaceSecondary],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -222,6 +245,7 @@ private struct NativeMediaLibraryThumbnail: View {
             NativeIcon.image("play.circle.fill", size: 32).foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
         }
+        .clipped()
         .overlay(alignment: .topTrailing) {
             if media.isVideo && isLoadingPoster {
                 ProgressView().controlSize(.small).padding(8)
@@ -232,10 +256,11 @@ private struct NativeMediaLibraryThumbnail: View {
             isLoadingPoster = true
             defer { if !Task.isCancelled { isLoadingPoster = false } }
             guard media.isVideo, let url = await store.mediaURL(for: media.url), !Task.isCancelled else { return }
-            let result = await NativeVideoThumbnailPipeline.shared.thumbnail(for: url, maxPixelSize: 600)
+            let result = await NativeVideoThumbnailPipeline.shared.thumbnail(for: url, maxPixelSize: 440)
             guard !Task.isCancelled else { return }
             poster = result.image
         }
+        .onDisappear { poster = nil }
     }
 }
 

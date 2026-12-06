@@ -34,6 +34,7 @@ struct NativePhotoThumbnail: View {
             image = result.image
             failed = image == nil
         }
+        .onDisappear { image = nil }
         .accessibilityLabel(media.name)
     }
 }

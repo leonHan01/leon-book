@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { completeTodo, editableFields, mergeEditorFields, saveEditor } from '../src/editor.js';
+import { canChangeTodoCompletion, completeTodo, editableFields, mergeEditorFields, saveEditor } from '../src/editor.js';
 import { emptyState, parsePairing, request, resolveEdit, SyncEngine, upgradeSyncState } from '../src/sync.js';
 
 const pairing = { url: 'https://mac.local:8765', token: 'a'.repeat(43), workspaceID: 'b'.repeat(64) };
@@ -8,6 +8,51 @@ const todo = { id: 'todo-1', title: '原始标题', notes: '原始备注', prior
 const drafts = { title: '手机标题', notes: '原始备注', priority: 1, dueDay: null };
 const makeState = () => ({ ...emptyState(), pairing, todos: [todo] });
 const emptyPage = { result: { items: [], hasMore: false } };
+
+test('undoing an unsent todo status change removes only that operation and restores the previous date', () => {
+  const state = saveEditor(makeState(), 'moments', null, { text: '另一条本地修改' });
+  const completed = { ...todo, completedAt: '2026-03-18T12:00:00Z' };
+  const reopened = completeTodo({ ...state, todos: [completed] }, completed, null);
+  const pending = reopened.outbox.at(-1);
+  assert.equal(canChangeTodoCompletion(pending), true);
+  const restored = completeTodo(reopened, reopened.todos[0], 'today');
+  assert.deepEqual(restored.todos, [completed]);
+  assert.deepEqual(restored.outbox, state.outbox);
+
+  pending.attempted = true;
+  assert.equal(canChangeTodoCompletion(pending), false);
+  assert.throws(() => completeTodo(reopened, reopened.todos[0], 'today'));
+  pending.attempted = false;
+  delete pending.baseFields;
+  assert.equal(canChangeTodoCompletion(pending), false);
+  const legacy = completeTodo(state, todo, 'today');
+  delete legacy.outbox.at(-1).baseFields;
+  assert.equal(completeTodo(legacy, legacy.todos[0], null).todos[0].completedAt, null);
+});
+
+test('saving a corrected rejected article requeues the new content, keeping the failed draft intact on validation errors', () => {
+  const initial = { title: '初稿', body: '正文', format: 'text' };
+  const saved = saveEditor(makeState(), 'articles', null, initial, [], { articleDestination: '工作' });
+  const [original] = saved.articles;
+  const [failed] = saved.outbox;
+  failed.attempted = true;
+  failed.error = { code: 'invalid_params', message: '需要修改' };
+  const savedCopy = structuredClone(saved);
+  assert.throws(() => saveEditor(saved, 'articles', original, initial, [], {
+    articleDestination: '../无效目录', retryOperation: failed,
+  }));
+  assert.deepEqual(saved, savedCopy);
+  const fixed = saveEditor(saved, 'articles', original, { ...initial, title: '已修正' }, [], { retryOperation: failed });
+  assert.deepEqual(saved, savedCopy);
+  const [retry] = fixed.outbox;
+  assert.equal(retry.attempted, false);
+  assert.notEqual(retry.id, failed.id);
+  assert.equal(retry.params.title, '已修正');
+  assert.equal(fixed.articles[0].sourceRelativePath, `工作/${retry.key}.html`);
+  assert.equal(fixed.articles[0].slug, retry.params.slug);
+  failed.error.code = 'write_unknown';
+  assert.throws(() => saveEditor(saved, 'articles', original, initial, [], { retryOperation: failed }));
+});
 
 test('a draft can change its destination offline and keeps that destination until the Mac supports it', async () => {
   const fields = { title: '离线草稿', body: '正文', format: 'text' };

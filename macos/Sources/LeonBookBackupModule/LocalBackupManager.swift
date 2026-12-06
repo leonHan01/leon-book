@@ -156,12 +156,13 @@ public enum LocalBackupManager {
         let destinationURL = destination.standardizedFileURL
         try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true)
         removeAbandonedTemporaryDirectories(in: destinationURL, using: fileManager)
+        var snapshots = try listSnapshots(in: destinationURL)
         var removedSnapshots = shouldEnforceRetention
-            ? try enforceRetention(in: destinationURL, policy: policy)
+            ? try enforceRetention(snapshots: &snapshots, policy: policy)
             : []
 
         let sourceFiles = try files(in: sourceURL, excludingManifest: false)
-        let precedingSnapshot = try listSnapshots(in: destinationURL).first
+        let precedingSnapshot = snapshots.first
         let precedingManifest = precedingSnapshot.flatMap { try? readManifest(at: $0.url) }
         let precedingRecords = Dictionary(
             uniqueKeysWithValues: (precedingManifest?.files ?? []).map { ($0.relativePath, $0) }
@@ -270,14 +271,20 @@ public enum LocalBackupManager {
             )
             try fileManager.moveItem(at: temporaryURL, to: finalURL)
 
-            if shouldEnforceRetention {
-                removedSnapshots.append(contentsOf: try enforceRetention(in: destinationURL, policy: policy))
+            let createdSnapshot = snapshot(from: manifest, at: finalURL, manifestReadable: true)
+            snapshots.insert(createdSnapshot, at: 0)
+            snapshots.sort {
+                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+                return $0.url.lastPathComponent > $1.url.lastPathComponent
             }
-            guard let snapshot = try listSnapshots(in: destinationURL).first(where: { $0.url == finalURL }) else {
+            if shouldEnforceRetention {
+                removedSnapshots.append(contentsOf: try enforceRetention(snapshots: &snapshots, policy: policy))
+            }
+            guard fileManager.fileExists(atPath: finalURL.appendingPathComponent(manifestFileName).path) else {
                 throw NativeBackupError.fileSystem(ModuleLocalization.text("备份完成，但无法重新读取快照清单"))
             }
             return NativeBackupCreationResult(
-                snapshot: snapshot,
+                snapshot: createdSnapshot,
                 reusedFileCount: reusedFileCount,
                 clonedFileCount: clonedFileCount,
                 copiedFileCount: copiedFileCount,
@@ -305,8 +312,8 @@ public enum LocalBackupManager {
                   (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
                 return nil
             }
-            if let manifest = try? readManifest(at: url) {
-                return snapshot(from: manifest, at: url, manifestReadable: true)
+            if let summary = try? readManifestSummary(at: url) {
+                return snapshot(from: summary, at: url, manifestReadable: true)
             }
             guard fileManager.fileExists(atPath: url.appendingPathComponent(manifestFileName).path) else {
                 return nil
@@ -336,7 +343,15 @@ public enum LocalBackupManager {
         policy: NativeBackupPolicy,
         now: Date = Date()
     ) throws -> [URL] {
-        let snapshots = try listSnapshots(in: destination)
+        var snapshots = try listSnapshots(in: destination)
+        return try enforceRetention(snapshots: &snapshots, policy: policy, now: now)
+    }
+
+    private static func enforceRetention(
+        snapshots: inout [NativeBackupSnapshot],
+        policy: NativeBackupPolicy,
+        now: Date = Date()
+    ) throws -> [URL] {
         guard snapshots.count > 1 else { return [] }
         let cutoff = Calendar(identifier: .gregorian).date(
             byAdding: .day,
@@ -344,14 +359,20 @@ public enum LocalBackupManager {
             to: now
         ) ?? .distantPast
         var removed: [URL] = []
+        var kept: [NativeBackupSnapshot] = []
+        kept.reserveCapacity(snapshots.count)
 
         // Always retain the newest valid snapshot. Older snapshots expire when
         // either the age or count boundary is exceeded.
-        for (index, snapshot) in snapshots.enumerated() where index > 0 {
-            guard index >= policy.maximumSnapshotCount || snapshot.createdAt < cutoff else { continue }
-            try FileManager.default.removeItem(at: snapshot.url)
-            removed.append(snapshot.url)
+        for (index, snapshot) in snapshots.enumerated() {
+            if index > 0 && (index >= policy.maximumSnapshotCount || snapshot.createdAt < cutoff) {
+                try FileManager.default.removeItem(at: snapshot.url)
+                removed.append(snapshot.url)
+            } else {
+                kept.append(snapshot)
+            }
         }
+        snapshots = kept
         return removed
     }
 
@@ -657,10 +678,59 @@ private extension LocalBackupManager {
             && !record.sha256.isEmpty
     }
 
+    private struct IgnoredBackupFileRecord: Decodable {}
+
+    private struct NativeBackupManifestSummary: Decodable {
+        let formatVersion: Int
+        let createdAt: String
+        let logicalSizeBytes: Int64
+        let storedSizeBytes: Int64
+        let reusedFileCount: Int
+        let fileCount: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case formatVersion, createdAt, logicalSizeBytes, storedSizeBytes, reusedFileCount, files
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
+            createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+            logicalSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .logicalSizeBytes) ?? 0
+            storedSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .storedSizeBytes) ?? 0
+            reusedFileCount = try container.decodeIfPresent(Int.self, forKey: .reusedFileCount) ?? 0
+            fileCount = (try container.decodeIfPresent([IgnoredBackupFileRecord].self, forKey: .files))?.count ?? 0
+        }
+    }
+
     static func readManifest(at snapshot: URL) throws -> NativeBackupManifest {
         try JSONDecoder().decode(
             NativeBackupManifest.self,
             from: Data(contentsOf: snapshot.appendingPathComponent(manifestFileName))
+        )
+    }
+
+    private static func readManifestSummary(at snapshot: URL) throws -> NativeBackupManifestSummary {
+        try JSONDecoder().decode(
+            NativeBackupManifestSummary.self,
+            from: Data(contentsOf: snapshot.appendingPathComponent(manifestFileName))
+        )
+    }
+
+    private static func snapshot(
+        from summary: NativeBackupManifestSummary,
+        at url: URL,
+        manifestReadable: Bool
+    ) -> NativeBackupSnapshot {
+        NativeBackupSnapshot(
+            url: url.standardizedFileURL,
+            createdAt: NativeBackupTimestamp.date(from: summary.createdAt) ?? .distantPast,
+            logicalSizeBytes: summary.logicalSizeBytes,
+            storedSizeBytes: summary.storedSizeBytes,
+            fileCount: summary.fileCount,
+            formatVersion: summary.formatVersion,
+            reusedFileCount: summary.reusedFileCount,
+            isManifestReadable: manifestReadable
         )
     }
 

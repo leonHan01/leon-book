@@ -6,6 +6,7 @@ struct EmailSettingsPanel: View {
     @State private var password = ""
     @State private var message: String?
     @State private var failed = false
+    @State private var confirmsClear = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -35,12 +36,18 @@ struct EmailSettingsPanel: View {
                         message = NativeLocalization.text("邮件设置已保存。")
                     } catch { failed = true; message = error.localizedDescription }
                 }
-                Button("清除邮件设置", role: .destructive) {
-                    do {
-                        try account.forget(); configuration = .init(); password = ""; failed = false
-                        message = NativeLocalization.text("邮件设置和授权码已清除。")
-                    } catch { failed = true; message = error.localizedDescription }
-                }
+                Button("清除邮件设置", role: .destructive) { confirmsClear = true }
+                    .confirmationDialog("清除当前工作区的邮件设置？", isPresented: $confirmsClear) {
+                        Button("清除邮件设置", role: .destructive) {
+                            do {
+                                try account.forget(); configuration = .init(); password = ""; failed = false
+                                message = NativeLocalization.text("邮件设置和授权码已清除。")
+                            } catch { failed = true; message = error.localizedDescription }
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将移除 SMTP 配置和已保存的授权码。")
+                    }
             }
             if let message { Text(message).font(.caption).foregroundStyle(failed ? Color.red : Color.secondary).textSelection(.enabled) }
         }

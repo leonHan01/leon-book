@@ -17,14 +17,16 @@ extension NativeAppModel {
         let request = dashboardLoadGeneration
         do {
             let loaded = try await activeStore.loadDashboard()
-            guard generation == workspaceGeneration, request == dashboardLoadGeneration else { return }
+            guard !Task.isCancelled, generation == workspaceGeneration, request == dashboardLoadGeneration else { return }
             dashboard = loaded
             isDashboardLoaded = true
             dashboardLoadError = nil
+            loadedAncillaryDomains.insert(.dashboard)
             ensureDashboardTodosLoaded()
         } catch {
-            guard generation == workspaceGeneration, request == dashboardLoadGeneration else { return }
+            guard !Task.isCancelled, generation == workspaceGeneration, request == dashboardLoadGeneration else { return }
             isDashboardLoaded = false
+            loadedAncillaryDomains.remove(.dashboard)
             dashboardLoadError = error.localizedDescription
         }
     }

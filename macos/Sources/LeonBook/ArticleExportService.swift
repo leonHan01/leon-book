@@ -73,6 +73,11 @@ enum ArticleExportService {
             }
             var cachedAssets: [String: String] = [:]
             var embeddedBytes = 0
+            let downloadConfig = URLSessionConfiguration.ephemeral
+            downloadConfig.timeoutIntervalForRequest = 20
+            downloadConfig.timeoutIntervalForResource = 60
+            let downloadSession = URLSession(configuration: downloadConfig)
+            defer { downloadSession.invalidateAndCancel() }
             for (index, article) in articles.enumerated() {
                 try Task.checkCancellation()
                 await progress(index, article.title)
@@ -80,16 +85,19 @@ enum ArticleExportService {
                     body: ArticleExportDocument.body(article, includeMetadata: includeMetadata),
                     links: articles.count > 1 ? filenames.mapValues(ArticleExportDocument.relativeURL) : [:], pdf: format == .pdf
                 )
-                var html = normalized.html
+                var replacements: [String: String] = [:]
+                replacements.reserveCapacity(normalized.references.count)
                 for reference in normalized.references {
                     try Task.checkCancellation()
                     let replacement = try await resolveAsset(
                         reference.value, article: article, store: store, root: root, articlesRoot: articlesRoot,
-                        directory: content, packaged: format == .package, cache: &cachedAssets, embeddedBytes: &embeddedBytes
+                        directory: content, packaged: format == .package, session: downloadSession,
+                        cache: &cachedAssets, embeddedBytes: &embeddedBytes
                     )
                     // A terminating quote avoids replacing asset:1 inside asset:10.
-                    html = html.replacingOccurrences(of: reference.token + "\"", with: RichArticleDocument.escape(replacement) + "\"")
+                    replacements[reference.token + "\""] = RichArticleDocument.escape(replacement) + "\""
                 }
+                let html = replaceTokensLinear(in: normalized.html, replacements: replacements)
                 let page = ArticleExportDocument.page(title: article.title, content: html)
                 let output = content.appendingPathComponent(filenames[article.slug]!)
                 if format == .pdf { try await renderer.writePDF(html: page, to: output) }
@@ -105,7 +113,7 @@ enum ArticleExportService {
                 let index = ArticleExportDocument.page(title: "LeonBook", content: "<header><h1>LeonBook</h1></header><ul>\(links)</ul>")
                 try Data(index.utf8).write(to: content.appendingPathComponent("index.html"), options: .atomic)
                 output = scratch.appendingPathComponent("articles.zip")
-                try archive(directory: content, to: output)
+                try await archive(directory: content, to: output)
             } else { output = content.appendingPathComponent(filenames[articles[0].slug]!) }
             try Task.checkCancellation()
             try publish(output, to: destination)
@@ -119,6 +127,7 @@ enum ArticleExportService {
     private static func resolveAsset(
         _ reference: String, article: NativeArticle, store: LocalBlogStore,
         root: URL, articlesRoot: URL, directory: URL, packaged: Bool,
+        session: URLSession,
         cache: inout [String: String], embeddedBytes: inout Int
     ) async throws -> String {
         let source: URL
@@ -131,11 +140,6 @@ enum ArticleExportService {
         if let remote {
             key = remote.absoluteString
             if let cached = cache[key] { return cached }
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 20
-            configuration.timeoutIntervalForResource = 60
-            let session = URLSession(configuration: configuration)
-            defer { session.invalidateAndCancel() }
             do {
                 let (url, response) = try await session.download(from: remote)
                 temporaryDownload = url
@@ -201,23 +205,55 @@ enum ArticleExportService {
         file.path == root.path || file.path.hasPrefix(root.path + "/")
     }
 
-    private static func archive(directory: URL, to destination: URL) throws {
+    private static func replaceTokensLinear(in html: String, replacements: [String: String]) -> String {
+        guard !replacements.isEmpty else { return html }
+        var matches: [(range: Range<String.Index>, replacement: String)] = []
+        for (token, replacement) in replacements {
+            var searchStart = html.startIndex
+            while searchStart < html.endIndex,
+                  let range = html.range(of: token, range: searchStart..<html.endIndex) {
+                matches.append((range, replacement))
+                searchStart = range.upperBound
+            }
+        }
+        guard !matches.isEmpty else { return html }
+        matches.sort { $0.range.lowerBound < $1.range.lowerBound }
+        var result = String()
+        result.reserveCapacity(html.utf8.count + matches.reduce(0) { $0 + $1.replacement.utf8.count })
+        var cursor = html.startIndex
+        for match in matches {
+            guard match.range.lowerBound >= cursor else { continue }
+            result.append(contentsOf: html[cursor..<match.range.lowerBound])
+            result.append(match.replacement)
+            cursor = match.range.upperBound
+        }
+        result.append(contentsOf: html[cursor..<html.endIndex])
+        return result
+    }
+
+    private static func archive(directory: URL, to destination: URL) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         process.arguments = ["-c", "-k", "--keepParent", "--norsrc", directory.path, destination.path]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-        try process.run()
-        while finished.wait(timeout: .now() + 0.1) == .timedOut {
-            if Task.isCancelled {
-                if process.isRunning { process.terminate() }
-                process.waitUntilExit()
-                throw CancellationError()
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { finished in
+                    continuation.resume(returning: finished.terminationStatus)
+                }
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
             }
+        } onCancel: {
+            if process.isRunning { process.terminate() }
         }
-        guard process.terminationStatus == 0 else { throw ArticleExportError.archiveFailed }
+        try Task.checkCancellation()
+        guard status == 0 else { throw ArticleExportError.archiveFailed }
     }
 
     /// Stage on the destination volume so cancellation/failure leaves the old export intact.

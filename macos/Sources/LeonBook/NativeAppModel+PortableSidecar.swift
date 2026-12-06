@@ -43,6 +43,7 @@ extension NativeAppModel {
 
     func importPortableSidecarAfterExternalChange() async throws {
         let result = try await store.importPortableSidecarIfEnabled()
+        guard result.didChange || result.foundSidecar || isPortableSidecarEnabled else { return }
         try await refreshPortableStateAfterImport(result)
         if isPortableSidecarEnabled { portableSidecarRevision = UUID() }
     }

@@ -62,6 +62,7 @@ public final class NativeAppModel: ObservableObject {
         didSet { cachedWorkspaceResourceIndex = nil }
     }
     var cachedWorkspaceResourceIndex: NativeWorkspaceResourceIndex?
+    var workspaceResourceLoadGeneration = 0
     @Published var activity: [NativeActivityDay] = []
     @Published var dashboard = NativeDashboardDocument.standard
     let dashboardEditing = NativeDashboardEditingState()
@@ -270,6 +271,8 @@ public final class NativeAppModel: ObservableObject {
             loadingOperations.reset()
             articleLibraryUpdateCoordinator.cancel()
             articleGraphLoadGeneration += 1
+            workspaceAncillaryLoadTask?.cancel()
+            workspaceAncillaryLoadTask = nil
             loadedAncillaryDomains.removeAll()
             for task in ancillaryDomainTasks.values { task.cancel() }
             ancillaryDomainTasks.removeAll()
@@ -513,6 +516,10 @@ public final class NativeAppModel: ObservableObject {
         if articleLibraryProjection.updatePageViews(for: slug, to: pageViews) {
             articles = articleLibraryProjection.articles
         }
+    }
+
+    var articleLinkCollection: NativeArticleLinkCollection {
+        articleLibraryProjection.linkCollection
     }
 
     func resolveArticleLink(_ reference: String) -> NativeArticleSummary? {
@@ -780,7 +787,6 @@ public final class NativeAppModel: ObservableObject {
         }
         try await loadWorkspace(workspace)
         needsWorkDirectorySelection = false
-        storageReady = true
     }
 
     private func workDirectoryForStartup() -> URL? {
@@ -1074,14 +1080,20 @@ public final class NativeAppModel: ObservableObject {
         editorAutosaveTask?.cancel()
         guard storageReady, isEditorDirty, hasRecoverableEditorContent else {
             if !isEditorDirty {
-                editorAutosaveStatus = editor.updatedAt == nil ? NativeLocalization.text("尚未自动保存") : NativeLocalization.text("已保存")
+                let status = editor.updatedAt == nil ? NativeLocalization.text("尚未自动保存") : NativeLocalization.text("已保存")
+                if editorAutosaveStatus != status {
+                    editorAutosaveStatus = status
+                }
             }
             return
         }
 
         let recoveryID = editor.recoveryID
         let generation = workspaceGeneration
-        editorAutosaveStatus = NativeLocalization.text("等待自动保存…")
+        let pendingStatus = NativeLocalization.text("等待自动保存…")
+        if editorAutosaveStatus != pendingStatus {
+            editorAutosaveStatus = pendingStatus
+        }
         editorAutosaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, let self,
@@ -1148,7 +1160,7 @@ public final class NativeAppModel: ObservableObject {
         }
         let title = editor.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = editor.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, !RichArticleDocument.plainText(body).isEmpty || !editor.media.isEmpty || body.contains("<img ") else {
+        guard !title.isEmpty, RichArticleDocument.hasContent(body) || !editor.media.isEmpty else {
             errorMessage = NativeStoreError.invalidArticle.localizedDescription
             return
         }
@@ -1377,8 +1389,8 @@ public final class NativeAppModel: ObservableObject {
     }
 
     @discardableResult
-    func restoreTrash(_ item: NativeTrashItem) -> Task<Void, Never>? {
-        performTrashMutation(restoring: item.kind) { store in
+    func restoreTrash(_ item: NativeTrashItem, onRestored: @escaping () -> Void = {}) -> Task<Void, Never>? {
+        performTrashMutation(restoring: item.kind, onSuccess: onRestored) { store in
             try await store.restoreTrash(item)
         }
     }
@@ -1398,6 +1410,7 @@ public final class NativeAppModel: ObservableObject {
     @discardableResult
     private func performTrashMutation(
         restoring kind: NativeTrashKind? = nil,
+        onSuccess: @escaping () -> Void = {},
         _ mutation: @escaping (LocalBlogStore) async throws -> Void
     ) -> Task<Void, Never>? {
         guard !isBackingUp, !isSwitchingWorkspace, !loadingOperations.contains(.trash) else { return nil }
@@ -1434,6 +1447,7 @@ public final class NativeAppModel: ObservableObject {
                 guard isCurrent() else { return }
                 scheduleBackup()
                 errorMessage = nil
+                onSuccess()
             } catch {
                 guard isCurrent() else { return }
                 errorMessage = error.localizedDescription
@@ -1555,22 +1569,27 @@ public final class NativeAppModel: ObservableObject {
             errorMessage = error.localizedDescription
             return
         }
-        guard !isPublishingMoment else { return }
+        guard !isPublishingMoment, !isUploadingMedia else { return }
+        let submitted = momentDraft
+        let submittedID = editingMomentID
+        let startedInPrivacyMode = privacyModeEnabled
+        let generation = workspaceGeneration
+        let targetStore = store
+        let previous = moments.first { $0.id == submittedID }
+        momentComposer.saveMessage = nil
         isPublishingMoment = true
 
         Task {
             defer { isPublishingMoment = false }
             do {
-                let generation = workspaceGeneration
-                let previous = moments.first { $0.id == editingMomentID }
                 let saved: NativeMoment
-                if let editingMomentID {
-                    saved = try await store.updateMoment(
-                        id: editingMomentID,
-                        text: momentDraft.text,
-                        textRuns: momentDraft.textRuns,
-                        images: momentDraft.images,
-                        isPrivate: momentDraft.isPrivate
+                if let submittedID {
+                    saved = try await targetStore.updateMoment(
+                        id: submittedID,
+                        text: submitted.text,
+                        textRuns: submitted.textRuns,
+                        images: submitted.images,
+                        isPrivate: submitted.isPrivate
                     )
                     guard generation == workspaceGeneration else { return }
                     if let index = moments.firstIndex(where: { $0.id == saved.id }) {
@@ -1580,24 +1599,44 @@ public final class NativeAppModel: ObservableObject {
                             moments[index] = saved
                         }
                     }
-                    self.editingMomentID = nil
                 } else {
-                    saved = try await store.saveMoment(
-                        text: momentDraft.text,
-                        textRuns: momentDraft.textRuns,
-                        images: momentDraft.images,
-                        isPrivate: momentDraft.isPrivate
+                    saved = try await targetStore.saveMoment(
+                        text: submitted.text,
+                        textRuns: submitted.textRuns,
+                        images: submitted.images,
+                        isPrivate: submitted.isPrivate
                     )
                     guard generation == workspaceGeneration else { return }
                     if privacyModeEnabled || !saved.isPrivate { moments.insert(saved, at: 0) }
                 }
-                momentDraft = NativeMomentDraft()
+                if submitted.isPrivate, startedInPrivacyMode, !privacyModeEnabled,
+                   let hiddenDraft = concealedMomentDrafts.removeValue(forKey: submittedID ?? "") {
+                    if hiddenDraft != submitted { concealedMomentDrafts[saved.id] = hiddenDraft }
+                } else if editingMomentID == submittedID, momentDraft == submitted {
+                    editingMomentID = nil
+                    momentDraft = NativeMomentDraft()
+                } else if editingMomentID == submittedID, !momentDraft.isEmpty {
+                    if !saved.isPrivate || privacyModeEnabled {
+                        editingMomentID = saved.id
+                    } else {
+                        concealedMomentDrafts[saved.id] = momentDraft
+                        editingMomentID = nil
+                        momentDraft = NativeMomentDraft()
+                    }
+                }
+                momentComposer.saveMessage = submittedID == nil
+                    ? NativeLocalization.text("微博已发布。")
+                    : NativeLocalization.text("微博修改已保存。")
+                if editingMomentID == saved.id, momentDraft != submitted {
+                    momentComposer.saveMessage = NativeLocalization.text("微博已保存，后续输入仍待保存。")
+                }
                 if (previous?.isPrivate ?? false) != saved.isPrivate {
                     NativeWorkspaceWindows.reloadAfterContentPrivacyChange(in: store.rootURL, excluding: self, momentIDs: [saved.id])
                 }
                 if saved.isPrivate, !privacyModeEnabled { invalidateContentPreviews() }
                 try await reloadMomentFeed(refreshesFacets: true)
                 try await refreshActivity()
+                guard generation == workspaceGeneration else { return }
                 scheduleBackup()
                 errorMessage = nil
                 recordFirstPartyModuleEvent(
@@ -1606,6 +1645,7 @@ public final class NativeAppModel: ObservableObject {
                     payload: ["kind": "moment", "id": saved.id]
                 )
             } catch {
+                guard generation == workspaceGeneration else { return }
                 errorMessage = error.localizedDescription
             }
         }

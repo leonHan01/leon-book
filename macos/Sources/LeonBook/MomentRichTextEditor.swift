@@ -12,6 +12,11 @@ final class MomentRichTextController: ObservableObject {
         self.textView = textView
     }
 
+    func focus() {
+        guard let textView else { return }
+        textView.window?.makeFirstResponder(textView)
+    }
+
     func toggleBold() {
         guard let textView else { return }
         let range = textView.selectedRange()

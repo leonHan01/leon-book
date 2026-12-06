@@ -4,15 +4,15 @@ import DOMPurify from 'dompurify';
 import appIcon from './assets/leonbook-icon.png';
 import './style.css';
 import { attachmentKind, mediaPath, recordAttachments, uploadName } from '../shared/attachments.js';
-import { articleSourcePath, defaultArticleFolder, validArticleDestination } from '../shared/article-placement.js';
+import { defaultArticleFolder, validArticleDestination } from '../shared/article-placement.js';
 import { inlineArticleID } from '../shared/inline-article-images.js';
 import { clearAttachmentCache, loadArticleDrafts, loadState, removeArticleDraft, saveArticleDraft, saveState } from './storage.js';
 import { attachmentCard, cacheUploadedAttachments, pendingAttachmentCard, previewImageBlob } from './attachments.js';
 import { articleFolderPath, buildArticleDirectory, parentFolderPath } from './article-directories.js';
 import { searchArticles, searchText } from './article-search.js';
-import { browsingViewKey, loadBrowsingState, saveBrowsingState, setBrowsingPosition } from './browsing-state.js';
-import { emptyState, isPrivateRecord, keyOf, pairDevice, parsePairing, readRecord, request, resolveEdit, SyncEngine, upgradeSyncState } from './sync.js';
-import { completeTodo, editableFields, mergeEditorFields, saveEditor, uuid, validateUploadSelection } from './editor.js';
+import { browsingViewKey, loadBrowsingState, privateBrowsingState, saveBrowsingState, setBrowsingPosition } from './browsing-state.js';
+import { emptyState, hasConflict, isPrivateRecord, keyOf, pairDevice, parsePairing, readRecord, request, resolveEdit, SyncEngine, upgradeSyncState } from './sync.js';
+import { canChangeTodoCompletion, completeTodo, editableFields, mergeEditorFields, retryRejectedEdit, saveEditor, uuid, validateUploadSelection } from './editor.js';
 import { imagePreviews, loadPhoto } from './attachment-images.js';
 import { rememberReadingPosition } from './reading-position.js';
 import { showPhotoGallery } from './photo-gallery.js';
@@ -21,12 +21,15 @@ import { createArticleRichEditor } from './article-rich-editor.js';
 
 const root = document.querySelector('#app');
 const labels = { articles: '文章', moments: '微博', todos: '待办' };
+const createLabels = { articles: '新建文章', moments: '发微博', todos: '添加待办' };
 let state, browsing, renderedBrowsing, busy = false, notice = '', browsingTimer;
 let modal, modalDismiss, momentFeed, gallery, readerImages;
 let updateSyncView;
 let updateSyncDetails;
+let finishSnapshotView;
 let articleDrafts = new Map(), draftButton, activeArticleDraft;
 let privacyModeEnabled = false;
+let publicBrowsing;
 let foreground = !document.hidden, autoRequested = false, autoTimer, nextAutoAt = 0;
 
 function el(tag, props = {}, ...children) {
@@ -41,10 +44,40 @@ function el(tag, props = {}, ...children) {
 }
 
 const button = (label, click, opts = {}) => el('button', { type: 'button', onclick: click, ...opts }, label);
-const dateLabel = value => value && Number.isFinite(new Date(value).getTime())
-  ? new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
-  : '';
+const feedback = el('p', { class: 'action-feedback', role: 'status', 'aria-atomic': 'true' });
+document.body.append(feedback);
+let feedbackTimer;
+function showFeedback(message) {
+  clearTimeout(feedbackTimer);
+  feedback.textContent = message;
+  feedbackTimer = setTimeout(() => { feedback.textContent = ''; }, 4200);
+}
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const dateLabel = value => {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? dateFormatter.format(date) : '';
+};
 const operation = (kind, item) => state.outbox.find(op => op.kind === kind && op.key === keyOf(kind, item));
+const outboxLookup = kind => {
+  const map = new Map();
+  for (const op of state.outbox) {
+    if (op.kind === kind && !map.has(op.key)) map.set(op.key, op);
+  }
+  return map;
+};
+let searchDebounceTimer;
+let directoryCache = { articles: null, folders: null, privacy: null, value: null };
+function cachedArticleDirectory() {
+  const articles = state.articles;
+  const folders = state.articleFolders ?? [];
+  if (directoryCache.articles === articles && directoryCache.folders === folders && directoryCache.privacy === privacyModeEnabled) {
+    return directoryCache.value;
+  }
+  const value = buildArticleDirectory(visibleRecords('articles'), folders);
+  directoryCache = { articles, folders, privacy: privacyModeEnabled, value };
+  return value;
+}
 
 const canShowContent = item => privacyModeEnabled || !isPrivateRecord(item);
 const visibleRecords = kind => state[kind].filter(canShowContent);
@@ -127,11 +160,11 @@ function itemContent(kind, item) {
   return el('div', {}, el('p', { class: 'muted' }, meta.join(' · ')), el('p', { class: 'preserve-lines' }, item.notes || ''));
 }
 
-function modalOpen(title, build, { reader = false, beforeClose, beforeDismiss, onClose } = {}) {
+function modalOpen(title, build, { reader = false, beforeClose, beforeDismiss, onClose, onBack } = {}) {
   if (!modal?.open) storeBrowsingPosition();
   modal?.close();
   const content = el('section', { class: 'sheet-content' });
-  const back = button(reader ? '‹ 返回' : '关闭', () => dismiss(), { class: 'quiet', 'aria-label': reader ? '返回文章列表' : undefined });
+  const back = button(reader || onBack ? '‹ 返回' : '关闭', () => dismiss(), { class: 'quiet', 'aria-label': reader ? '返回文章列表' : undefined });
   const header = reader
     ? el('header', { class: 'sheet-header reader-toolbar' }, back, el('span', { class: 'reader-toolbar-title' }, title))
     : el('header', { class: 'sheet-header' }, el('h2', {}, title), back);
@@ -147,6 +180,7 @@ function modalOpen(title, build, { reader = false, beforeClose, beforeDismiss, o
     }
     beforeClose?.();
     dialog.close();
+    onBack?.();
   };
   const dismissFromSystem = () => {
     const menu = reader && dialog.querySelector('.reader-menu[open]');
@@ -170,29 +204,82 @@ function modalOpen(title, build, { reader = false, beforeClose, beforeDismiss, o
   updateImageNetwork();
 }
 
-function formError(form, message) { form.querySelector('[role="alert"]').textContent = message; }
+function formError(form, message, focus = false) {
+  const error = form.closest('dialog').querySelector('[role="alert"]');
+  error.textContent = message;
+  if (focus) {
+    error.tabIndex = -1;
+    error.focus();
+  }
+}
 
-function bindForm(form, dialog, action, trackEdits = true) {
+function bindForm(form, dialog, action, { trackEdits = true, headerAction = true, pendingLabel = '保存中…' } = {}) {
+  const submit = form.querySelector('[type="submit"]');
+  if (headerAction) {
+    const header = dialog.querySelector('.sheet-header');
+    const back = header.querySelector('button');
+    const error = form.querySelector('[role="alert"]');
+    const draftStatus = form.querySelector('.draft-save-status');
+    dialog.classList.add('editor-sheet');
+    form.id = 'editor-' + uuid();
+    submit.setAttribute('form', form.id);
+    header.prepend(back);
+    header.append(submit);
+    if (draftStatus) header.append(draftStatus);
+    header.append(error);
+
+    const viewport = window.visualViewport;
+    if (viewport) {
+      const fit = () => {
+        // The iOS keyboard can shrink only the visual viewport.
+        const normalScale = Math.abs(viewport.scale - 1) < .01;
+        const top = normalScale ? viewport.offsetTop : 0;
+        const height = normalScale ? viewport.height : window.innerHeight;
+        dialog.style.setProperty('--editor-top', top + 'px');
+        dialog.style.setProperty('--editor-bottom', Math.max(0, window.innerHeight - top - height) + 'px');
+        dialog.style.setProperty('--editor-height', height + 'px');
+      };
+      fit();
+      viewport.addEventListener('resize', fit);
+      viewport.addEventListener('scroll', fit);
+      dialog.addEventListener('close', () => {
+        viewport.removeEventListener('resize', fit);
+        viewport.removeEventListener('scroll', fit);
+      }, { once: true });
+    }
+  }
   if (trackEdits) form.addEventListener('input', () => { dialog.dataset.dirty = 'true'; });
+  const protectEdits = event => {
+    if (dialog.open && (dialog.dataset.dirty === 'true' || dialog.dataset.saving === 'true' || activeArticleDraft?.hasUnsavedChanges())) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', protectEdits);
+  dialog.addEventListener('close', () => window.removeEventListener('beforeunload', protectEdits), { once: true });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (dialog.dataset.saving === 'true') return;
-    const submit = form.querySelector('[type="submit"]');
+    const label = submit.textContent;
     dialog.dataset.saving = 'true';
     submit.disabled = true;
+    submit.textContent = pendingLabel;
     formError(form, '');
     const values = new FormData(form);
     form.inert = true;
+    let problem;
     try {
       if (await action(values) === false) return;
       dialog.close();
       render();
     } catch (error) {
-      formError(form, error?.message || '保存失败，请重试。');
+      problem = error?.message || '保存失败，请重试。';
     } finally {
       submit.disabled = false;
+      submit.textContent = label;
       form.inert = false;
       dialog.dataset.saving = 'false';
+      if (problem && dialog.open) formError(form, problem, true);
     }
   });
 }
@@ -264,26 +351,29 @@ function updateDraftButton() {
 }
 
 function openArticleDrafts() {
+  const drafts = [...articleDrafts.values()].filter(canShowDraft).sort((a, b) => b.savedAt - a.savedAt);
+  if (!drafts.length) return;
   modalOpen('本地草稿', content => {
-    const drafts = [...articleDrafts.values()].filter(canShowDraft).sort((a, b) => b.savedAt - a.savedAt);
     for (const draft of drafts) {
       const label = draft.fields.title.trim() || '未命名文章';
       content.append(button(label, () => {
         const article = state.articles.find(item => item.slug === draft.base?.slug);
         const op = article && operation('articles', article);
         if (op?.error && draft.id === 'merge:' + op.id) {
-          editArticle(draft.base, { op, local: article, remote: draft.base }, draft);
+          editArticle(draft.base, { conflict: { op, local: article, remote: draft.base }, selectedDraft: draft, onBack: openArticleDrafts });
+        } else if (op?.error && draft.id === 'retry:' + op.id && !hasConflict(op) && op.error.code !== 'write_unknown') {
+          editArticle(article, { retryOperation: op, selectedDraft: draft, onBack: openArticleDrafts });
         } else {
-          editArticle(op?.error || op?.attempted ? null : article, null, draft);
+          editArticle(op?.error || op?.attempted ? null : article, { selectedDraft: draft, onBack: openArticleDrafts });
         }
       }, { class: 'draft-entry' }));
     }
   });
 }
 
-function editArticle(original, conflict, selectedDraft) {
+function editArticle(original, { conflict, selectedDraft, onBack, retryOperation } = {}) {
   if (!canShowContent(original) || (selectedDraft && !canShowDraft(selectedDraft))) return;
-  let id = selectedDraft?.id ?? draftID(original, conflict);
+  let id = selectedDraft?.id ?? (retryOperation ? 'retry:' + retryOperation.id : draftID(original, conflict));
   let restored = selectedDraft ?? articleDrafts.get(id);
   if (restored && !canShowDraft(restored)) {
     if (id !== 'new') return;
@@ -296,12 +386,12 @@ function editArticle(original, conflict, selectedDraft) {
   const startingFiles = restored?.files ?? conflict?.op.files ?? (original && operation('articles', original)?.files) ?? [];
   const chooseFolder = !conflict && (!original || operation('articles', original)?.method === 'articles.create');
   const key = [draftWorkspace(), id];
-  let rich, session;
+  let rich, session, status;
   modalOpen(conflict ? '手动合并' : original ? '编辑文章' : '新建文章', (content, dialog) => {
     const form = el('form', { class: 'editor article-editor-form' });
     const title = el('input', { name: 'title', value: fields.title, required: true });
     const privacy = el('input', { name: 'isPrivate', type: 'checkbox', checked: fields.isPrivate === true });
-    const status = el('p', { class: 'muted', 'aria-live': 'polite' });
+    status = el('p', { class: 'muted draft-save-status', role: 'status', tabindex: -1 });
     const discard = button('丢弃本地草稿', async () => {
       if (dialog.dataset.saving === 'true' || !confirm('丢弃这份本地草稿？')) return;
       dialog.dataset.saving = 'true';
@@ -321,7 +411,7 @@ function editArticle(original, conflict, selectedDraft) {
     let folder;
     const layout = el('div', { class: 'article-editor-fields' }, field('标题', title));
     if (chooseFolder) {
-      const directory = buildArticleDirectory(visibleRecords('articles'), state.articleFolders ?? []);
+      const directory = cachedArticleDirectory();
       const selected = restored?.folder ?? (original ? articleFolderPath(original) : browsing.folder);
       const paths = [...new Set([...directory.keys(), selected])]
         .filter(path => path !== defaultArticleFolder && validArticleDestination(path)).sort((a, b) => a.localeCompare(b));
@@ -342,8 +432,10 @@ function editArticle(original, conflict, selectedDraft) {
 
     let inline = new Set();
     function changed() {
-      inline = rich.inlineIDs();
-      picker.renderFiles();
+      const nextInline = rich.inlineIDs();
+      const inlineChanged = nextInline.size !== inline.size || [...nextInline].some(id => !inline.has(id));
+      inline = nextInline;
+      if (inlineChanged) picker.renderFiles();
       dialog.dataset.dirty = 'false';
       discard.hidden = false;
       session.changed();
@@ -393,7 +485,7 @@ function editArticle(original, conflict, selectedDraft) {
       articleDrafts.set(id, snapshot);
       updateDraftButton();
     }, (message, error) => {
-      status.textContent = message;
+      if (status.textContent !== message) status.textContent = message;
       status.classList.toggle('error', Boolean(error));
     }, Boolean(restored));
     activeArticleDraft = session;
@@ -410,6 +502,7 @@ function editArticle(original, conflict, selectedDraft) {
       if (!title || !rich.hasContent()) throw new Error('请填写标题，并在正文输入文字或插图。');
       const base = conflict ? resolveEdit(state, conflict.op, baseArticle) : state;
       const next = saveEditor(base, 'articles', baseArticle, { title, ...body, isPrivate: privacy.checked }, picker.files(), {
+        retryOperation,
         articleDestination: folder ? values.get('articleFolder') : undefined,
       });
       await session.settle();
@@ -417,14 +510,19 @@ function editArticle(original, conflict, selectedDraft) {
         await commit(next, { removeDraft: key });
         articleDrafts.delete(id);
         updateDraftButton();
-        notice = '已保存到本机。';
+        showFeedback('文章已保存到本机。');
       } catch (error) {
         session.resume();
         throw error;
       }
-    }, false);
+    }, { trackEdits: false });
   }, {
-    beforeDismiss: () => session.flush(),
+    onBack,
+    async beforeDismiss() {
+      if (await session.flush()) return true;
+      status.focus();
+      return false;
+    },
     onClose() {
       rich.dispose();
       if (activeArticleDraft === session) activeArticleDraft = null;
@@ -432,9 +530,10 @@ function editArticle(original, conflict, selectedDraft) {
   });
 }
 
-function edit(kind, original, conflict) {
+function edit(kind, original, options = {}) {
   if (!canShowContent(original)) return;
-  if (kind === 'articles') { editArticle(original, conflict); return; }
+  if (kind === 'articles') { editArticle(original, options); return; }
+  const { conflict, onBack, retryOperation } = options;
   const draft = conflict?.local ?? original;
   const initial = conflict ? mergeEditorFields(kind, conflict.remote, conflict.op) : editableFields(kind, original);
   const formTitle = conflict ? '手动合并' : `${original ? '编辑' : '新建'}${labels[kind]}`;
@@ -490,19 +589,19 @@ function edit(kind, original, conflict) {
         if (fields.title === '' || (fields.text?.trim() === '' && !original?.images?.length && !files?.length)) {
           throw new Error('请填写完整的内容。');
         }
-        next = saveEditor(base, kind, original, fields, files);
+        next = saveEditor(base, kind, original, fields, files, { retryOperation });
       }
       await commit(next);
-      notice = '已保存到本机。';
+      showFeedback(labels[kind] + '已保存到本机。');
     });
-  });
+  }, { onBack });
 }
 
 async function fetchRemote(op) {
   if (!state.pairing) throw new Error('请先连接 Mac。');
   if (op.method.endsWith('.create') && op.kind !== 'articles') return null;
   const remote = await readRecord((action, args) => request(state.pairing, action, args), op.kind, op.key, { includePrivate: true });
-  if (!canShowContent(remote)) throw new Error('开启隐私模式后可处理这条修改。');
+  if (!canShowContent(remote)) throw new Error('打开「显示私密内容」后可处理这条修改。');
   return remote;
 }
 
@@ -517,18 +616,22 @@ function conflictDialog(op, local) {
     if (op.files?.length) localCard.append(...op.files.map(file => pendingAttachmentCard(file, dialog)));
     const actions = el('div', { class: 'sheet-actions' });
     const error = el('p', { class: 'error', role: 'alert' });
-    content.append(message, el('div', { class: 'versions' }, localCard, remoteCard), actions, error);
+    content.append(message, actions, error, el('div', { class: 'versions' }, localCard, remoteCard));
     const act = action => async () => {
       if (dialog.dataset.saving === 'true') return;
       dialog.dataset.saving = 'true';
+      actions.inert = true;
       error.textContent = '';
       try { await action(); }
       catch (problem) { error.textContent = problem?.message || '操作失败，请重试。'; }
-      finally { dialog.dataset.saving = 'false'; }
+      finally {
+        dialog.dataset.saving = 'false';
+        actions.inert = false;
+      }
     };
     const finish = async (next, message) => {
       await commit(next);
-      notice = message;
+      showFeedback(message);
       dialog.close();
       render();
     };
@@ -557,37 +660,18 @@ function conflictDialog(op, local) {
           }), { class: 'primary', disabled: !copyable }));
         }
         if (remote && isConflict) {
-          actions.append(button('手动合并', () => edit(op.kind, remote, { op, local, remote })));
+          actions.append(button('手动合并', () => edit(op.kind, remote, {
+            conflict: { op, local, remote }, onBack: () => conflictDialog(op, local),
+          })));
         }
         if (!isConflict && !uncertain) {
-          actions.append(button('重新编辑', act(async () => {
-            // The Mac rejected this payload without writing. Queue a new ID
-            // with its original base version so any meanwhile edit still conflicts.
-            const originalParams = { ...op.params };
-            const next = structuredClone(state);
-            const retry = next.outbox.find(candidate => candidate.id === op.id);
-            retry.id = uuid();
-            if (op.method === 'articles.create') {
-              retry.key = `mobile-${retry.id}`;
-              originalParams.slug = retry.key;
-              const article = next.articles.find(item => item.slug === op.key);
-              article.slug = retry.key;
-              article.sourceRelativePath = articleSourcePath(originalParams.destinationFolder ?? defaultArticleFolder, retry.key);
-            }
-            retry.params = originalParams;
-            retry.attempted = false;
-            delete retry.error;
-            delete retry.transferError;
-            await commit(next);
-            render();
-            if (retry.method === 'todos.complete') {
-              dialog.close();
-              notice = '已重新排队，请在 Mac 上处理提示后再次同步。';
-              render();
-            } else {
-              edit(op.kind, next[op.kind].find(item => keyOf(op.kind, item) === retry.key));
-            }
-          })));
+          if (op.method === 'todos.complete') {
+            actions.append(button('重新排队', act(() => finish(retryRejectedEdit(state, op).state, '状态修改已重新排队。'))));
+          } else {
+            actions.append(button('重新编辑', () => edit(op.kind, local, {
+              retryOperation: op, onBack: () => conflictDialog(op, local),
+            })));
+          }
         }
         actions.append(button(remote ? '采用 Mac 版本' : '清除这条本地修改', act(async () => {
           if (!confirm('确认清除这条尚未同步的手机修改？')) return;
@@ -614,7 +698,7 @@ function detail(kind, item) {
   modalOpen(item.title || labels[kind], (content, dialog) => {
     const date = dateLabel(item.createdAt || item.updatedAt);
     if (date) content.append(el('p', { class: 'muted' }, date));
-    if (readOnly) content.append(el('p', { class: 'muted' }, '当前查看的是本机版本。同步结束后，从列表重新打开可编辑或查看更新。'));
+    if (readOnly) showSyncSnapshot(content, dialog, kind, item);
     const refs = new Map(recordAttachments(kind, item).map(ref => [ref.path, ref]));
     const pairing = attachmentPairing();
     const key = keyOf(kind, item);
@@ -638,23 +722,61 @@ function detail(kind, item) {
       content.append(el('section', { class: 'attachments', 'aria-label': '附件' }, el('h3', {}, '附件'), remaining));
     }
     if (readOnly) return;
-    if (op?.attempted) content.append(el('p', { class: 'muted' }, '这条编辑等待 Mac 确认。'));
+    let hint = '';
+    if (op?.attempted) hint = '这条编辑等待 Mac 确认。';
+    else if (kind === 'todos' && op && !canChangeTodoCompletion(op)) {
+      hint = '同步这条修改后可切换完成状态。';
+    } else if (op?.method === 'todos.complete') {
+      hint = '完成状态已保存在手机，可在同步前撤销。';
+    }
+    const error = el('p', { class: 'error', role: 'alert' });
     const actions = el('div', { class: 'sheet-actions' },
-      button('编辑', () => edit(kind, item), { class: 'primary', disabled: op?.attempted || op?.method === 'todos.complete' }));
-    if (kind === 'todos') actions.append(button(item.completedAt ? '重新打开' : '标为完成', async () => {
+      button('编辑', () => edit(kind, item, { onBack: () => detail(kind, item) }), { class: 'primary', disabled: op?.attempted || op?.method === 'todos.complete' }));
+    const toggleTitle = op?.method === 'todos.complete' && canChangeTodoCompletion(op)
+      ? '撤销状态修改' : item.completedAt ? '重新打开' : '标为完成';
+    if (kind === 'todos') actions.append(button(toggleTitle, async () => {
       const dialog = modal;
       if (dialog.dataset.saving === 'true') return;
       dialog.dataset.saving = 'true';
+      actions.inert = true;
+      error.textContent = '';
       try {
         await commit(completeTodo(state, item, item.completedAt ? null : new Date().toISOString()));
-        notice = '已保存到本机。';
+        showFeedback(op?.method === 'todos.complete' ? '已撤销状态修改。' : item.completedAt ? '待办已重新打开。' : '待办已标为完成。');
         dialog.close();
         render();
-      } catch (error) { content.append(el('p', { class: 'error', role: 'alert' }, error.message)); }
-      finally { dialog.dataset.saving = 'false'; }
-    }, { disabled: Boolean(op) }));
-    content.append(actions);
+      } catch (problem) { error.textContent = problem?.message || '状态保存失败，请重试。'; }
+      finally {
+        dialog.dataset.saving = 'false';
+        actions.inert = false;
+      }
+    }, { disabled: !canChangeTodoCompletion(op) }));
+    content.prepend(actions, error, hint ? el('p', { class: 'muted' }, hint) : '');
   });
+}
+
+function showSyncSnapshot(content, dialog, kind, item, beforeReopen) {
+  const status = el('p', { class: 'muted', role: 'status' }, '正在同步，当前显示手机上已保存的内容。');
+  const panel = el('div', { class: 'snapshot-status' }, status);
+  content.append(panel);
+  const key = keyOf(kind, item);
+  const finished = () => {
+    if (!dialog.open) return;
+    const latest = state[kind].find(record => keyOf(kind, record) === key);
+    if (!latest || !canShowContent(latest)) {
+      status.textContent = '这条内容已移出当前列表。';
+      return;
+    }
+    status.textContent = state.lastSyncError ? '同步未完成，可打开本机当前版本。' : '同步已结束。';
+    panel.append(button('打开当前版本', () => {
+      beforeReopen?.();
+      detail(kind, latest);
+    }));
+  };
+  finishSnapshotView = finished;
+  dialog.addEventListener('close', () => {
+    if (finishSnapshotView === finished) finishSnapshotView = null;
+  }, { once: true });
 }
 
 const readerSizes = { small: ['小', '1rem'], standard: ['标准', '1.075rem'], large: ['大', '1.25rem'], extra: ['特大', '1.45rem'] };
@@ -735,7 +857,7 @@ function readArticle(item, op, readOnly) {
     }, { root: dialog });
     titleObserver.observe(heading);
     dialog.addEventListener('close', () => titleObserver.disconnect(), { once: true });
-    if (readOnly) content.append(el('p', { class: 'muted' }, '正在同步，当前显示手机上已保存的正文。'));
+    if (readOnly) showSyncSnapshot(content, dialog, 'articles', item, () => position.save());
 
     function photoTile(ref, alt, blob) {
       const index = photos.length;
@@ -789,7 +911,7 @@ function readArticle(item, op, readOnly) {
     position = rememberReadingPosition(dialog, body, pairing?.workspaceID, item);
     addReaderTools(dialog, toolbar, body, position, !readOnly && !op?.attempted ? () => {
       position.save();
-      edit('articles', item);
+      edit('articles', item, { onBack: () => detail('articles', item) });
     } : null);
   }, { reader: true, beforeClose() { position.save(); }, onClose() {
     previews?.dispose();
@@ -799,7 +921,7 @@ function readArticle(item, op, readOnly) {
 }
 
 function pairing() {
-  modalOpen('连接 Mac', (content, dialog) => {
+  modalOpen(state.pairing ? '配对设置' : '连接 Mac', (content, dialog) => {
     const platform = Capacitor.getPlatform();
     const nameInput = el('input', { name: 'device', value: platform === 'ios' ? 'iPhone' : platform === 'android' ? 'Android 手机' : '浏览器', maxlength: 64 });
     const paste = el('input', { name: 'payload', type: 'password', autocomplete: 'off', required: true });
@@ -825,11 +947,13 @@ function pairing() {
       if (switching || adoptLocalDrafts) await refreshArticleDrafts();
       if (switching) {
         clearTimeout(browsingTimer);
+        privacyModeEnabled = false;
+        publicBrowsing = null;
         browsing = loadBrowsingState(connection.workspaceID);
       } else {
-        saveBrowsingState(connection.workspaceID, browsing);
+        saveBrowsingState(connection.workspaceID, publicBrowsing ?? browsing);
       }
-      notice = '已连接 Mac。';
+      showFeedback('已连接 Mac。');
       dialog.addEventListener('close', () => sync(), { once: true });
     }
     if (Capacitor.isNativePlatform()) {
@@ -849,7 +973,7 @@ function pairing() {
             render();
           }
         } catch (error) {
-          if (!/cancel/i.test(error?.message ?? '')) formError(form, error?.message || '无法扫码，请检查相机权限或粘贴配对信息。');
+          if (!/cancel/i.test(error?.message ?? '')) formError(form, error?.message || '无法扫码，请检查相机权限或粘贴配对信息。', true);
         } finally {
           scan.disabled = connectButton.disabled = false;
           dialog.dataset.saving = 'false';
@@ -857,20 +981,28 @@ function pairing() {
       }, { class: 'primary' });
       nameInput.closest('label').after(scan);
     }
-    content.append(form);
-    bindForm(form, dialog, values => connect(values.get('payload'), nameInput.value), false);
     if (state.pairing) {
       const result = el('p', { class: 'muted', role: 'status' });
       const clear = button('清除附件缓存', async () => {
         clear.disabled = true;
+        result.classList.remove('error');
+        result.textContent = '正在清除附件缓存…';
         try {
           await clearAttachmentCache();
           result.textContent = '附件缓存已清除。连接 Mac 后可重新下载。';
-        } catch { result.textContent = '暂时无法清除附件缓存，请重试。'; }
+        } catch {
+          result.classList.add('error');
+          result.textContent = '暂时无法清除附件缓存，请重试。';
+        }
         finally { clear.disabled = false; }
       });
-      content.append(el('div', { class: 'sheet-actions' }, clear), result);
-    }
+      content.append(el('div', { class: 'paired-address' }, el('strong', {}, 'Mac 地址'), el('p', {}, state.pairing.url)),
+        el('details', { class: 'pair-again', open: state.lastSyncErrorCode === 'pairing_expired' }, el('summary', {}, '重新配对'), form),
+        el('div', { class: 'sheet-actions' }, clear), result);
+    } else content.append(form);
+    bindForm(form, dialog, values => connect(values.get('payload'), nameInput.value), {
+      trackEdits: false, headerAction: false, pendingLabel: '连接中…',
+    });
   });
 }
 
@@ -888,8 +1020,8 @@ function flushAutoSync() {
   }, Math.max(400, nextAutoAt - Date.now()));
 }
 
-async function sync({ onlyOperationID } = {}) {
-  if (busy || modal?.open || gallery?.open || !state.pairing) return;
+async function sync({ onlyOperationID, statusDialog } = {}) {
+  if (busy || (modal?.open && modal !== statusDialog) || gallery?.open || !state.pairing) return;
   autoRequested = false;
   clearTimeout(autoTimer);
   autoTimer = undefined;
@@ -906,9 +1038,9 @@ async function sync({ onlyOperationID } = {}) {
     await commit(next);
     if (becamePrivate) {
       gallery?.close();
-      modal?.close();
+      if (modal !== statusDialog) modal?.close();
       updateSyncView(true);
-    }
+    } else updateSyncDetails?.();
   };
   const engine = new SyncEngine(state, persist, async (action, args) => {
     const result = await request(state.pairing, action, args);
@@ -927,11 +1059,10 @@ async function sync({ onlyOperationID } = {}) {
   } finally {
     busy = false;
     updateSyncView(true);
+    finishSnapshotView?.();
     flushAutoSync();
   }
 }
-
-const hasConflict = op => ['conflict', 'not_found', 'already_exists', 'workspace_restored'].includes(op?.error?.code);
 
 function syncOverview() {
   const outbox = visibleOutbox();
@@ -963,16 +1094,21 @@ function syncStatus() {
   let refresh;
   modalOpen('同步状态', (content, dialog) => {
     const heading = el('p', { class: 'sync-detail-title', role: 'status' });
+    const counts = el('p', { class: 'muted' });
     const details = el('div', { class: 'sync-detail' });
-    content.append(heading, details);
     const afterClose = task => {
       dialog.addEventListener('close', task, { once: true });
       dialog.close();
     };
+    const needsPairing = () => !state.pairing || state.lastSyncErrorCode === 'pairing_expired';
+    const primary = button('', () => needsPairing() ? afterClose(pairing) : sync({ statusDialog: dialog }), { class: 'primary' });
+    content.append(el('div', {}, heading, counts), primary, details);
     refresh = () => {
-      const { title, last, attention } = syncOverview();
-      heading.textContent = title;
+      const { title, queued, last, attention } = syncOverview();
+      if (heading.textContent !== title) heading.textContent = title;
       heading.classList.toggle('error', attention);
+      counts.textContent = queued;
+      counts.hidden = !queued;
       details.replaceChildren();
       if (last) details.append(el('p', { class: 'muted' }, last));
       if (state.lastSyncError && !busy) details.append(el('p', { class: 'error' }, state.lastSyncError));
@@ -988,15 +1124,16 @@ function syncStatus() {
             failure || (op.attempted ? '等待 Mac 确认' : '待同步')));
         if (op.error && item) row.append(button('处理', () => detail(op.kind, item), { disabled: busy }));
         else if (state.pairing && op.transferError) {
-          row.append(button('重试此条', () => afterClose(() => sync({ onlyOperationID: op.id })), { disabled: busy }));
+          row.append(button('重试此条', () => sync({ onlyOperationID: op.id, statusDialog: dialog }), { disabled: busy || !navigator.onLine }));
         }
         details.append(row);
       }
-      if (!state.pairing || state.lastSyncErrorCode === 'pairing_expired') {
-        details.append(button(state.pairing ? '重新配对' : '连接 Mac', () => afterClose(pairing), { class: 'primary' }));
+      if (needsPairing()) {
+        primary.textContent = state.pairing ? '重新配对' : '连接 Mac';
+        primary.disabled = busy;
       } else {
-        const action = state.lastSyncError || outbox.some(op => op.transferError) ? '重试同步' : '立即同步';
-        details.append(button(action, () => afterClose(() => sync()), { class: 'primary', disabled: busy }));
+        primary.textContent = busy ? '同步中…' : state.lastSyncError || outbox.some(op => op.transferError) ? '重试同步' : '立即同步';
+        primary.disabled = busy || !navigator.onLine;
       }
     };
     updateSyncDetails = refresh;
@@ -1010,7 +1147,6 @@ function recordBadge(kind, item, op) {
   if (op) return '待同步';
   if (isPrivateRecord(item)) return '私密';
   if (kind === 'articles' && item.status === 'draft') return '草稿';
-  if (kind === 'todos' && item.completedAt) return '已完成';
   return '';
 }
 
@@ -1063,8 +1199,9 @@ function openPhotoViewer(kind, key, photos, index, blob, anchor) {
 
 function renderMomentFeed(container, items) {
   const images = imagePreviews({ pairing: attachmentPairing(), kind: 'moments', networkEnabled: canLoadMomentImages() });
+  const pendingByKey = outboxLookup('moments');
   const cards = items.map(item => {
-    const op = operation('moments', item);
+    const op = pendingByKey.get(keyOf('moments', item));
     const photos = momentPhotoSources(item, op);
     const text = item.text?.trim();
     const badge = recordBadge('moments', item, op);
@@ -1102,11 +1239,17 @@ function renderMomentFeed(container, items) {
   const { gridAutoRows, columnGap } = getComputedStyle(grid);
   const rowHeight = parseFloat(gridAutoRows);
   const gap = parseFloat(columnGap);
-  const rowSpan = card => `span ${Math.ceil((card.offsetHeight + gap) / rowHeight)}`;
-  const spans = cards.map(rowSpan);
-  cards.forEach((card, index) => { card.style.gridRowEnd = spans[index]; });
+  const spanForHeight = height => `span ${Math.ceil((height + gap) / rowHeight)}`;
+  const initialSpans = cards.map(card => spanForHeight(card.offsetHeight));
+  cards.forEach((card, index) => { card.style.gridRowEnd = initialSpans[index]; });
   const resize = new ResizeObserver(entries => {
-    for (const { target } of entries) target.style.gridRowEnd = rowSpan(target);
+    const updates = [];
+    for (const entry of entries) {
+      const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+      const next = spanForHeight(height);
+      if (entry.target.style.gridRowEnd !== next) updates.push([entry.target, next]);
+    }
+    for (const [target, next] of updates) target.style.gridRowEnd = next;
   });
   for (const card of cards) resize.observe(card);
   momentFeed = { images, dispose() { resize.disconnect(); images.dispose(); } };
@@ -1117,6 +1260,7 @@ function openArticleFolder(path) {
   browsing.folder = path;
   browsing.queries.articles = '';
   render({ restore: true });
+  root.querySelector('.article-breadcrumbs [aria-current]')?.focus({ preventScroll: true });
 }
 
 function renderArticleBreadcrumbs(container) {
@@ -1131,11 +1275,11 @@ function renderArticleBreadcrumbs(container) {
       button(name(path), () => openArticleFolder(path), { class: 'quiet' }),
       divider(),
     ]),
-    el('span', { 'aria-current': 'location' }, name(articleFolder)),
+    el('span', { 'aria-current': 'location', tabindex: -1 }, name(articleFolder)),
   );
 }
 
-function recordList(container, articleDirectory) {
+function recordList(container, articleDirectory, clearSearch) {
   momentFeed?.dispose();
   momentFeed = null;
   const kind = browsing.tab;
@@ -1150,8 +1294,9 @@ function recordList(container, articleDirectory) {
   if (!items.length && !folders.length) {
     const title = filter ? '没有匹配内容' : folder?.path ? '这个目录是空的' : `还没有${labels[kind]}`;
     const hint = filter ? (withinFolder ? '试试其他关键词，或搜索全部文章。' : '试试其他关键词。')
-      : folder?.path ? '' : '新建一条内容，或连接 Mac 同步已有资料。';
-    container.replaceChildren(el('section', { class: 'empty' }, el('h2', {}, title), hint ? el('p', {}, hint) : ''));
+      : state.pairing ? '' : '也可以连接 Mac，同步已有内容。';
+    container.replaceChildren(el('section', { class: 'empty' }, el('h2', {}, title), hint ? el('p', {}, hint) : '',
+      filter ? button('清除搜索', clearSearch) : ''));
     return;
   }
   if (kind === 'moments') {
@@ -1164,13 +1309,16 @@ function recordList(container, articleDirectory) {
       el('span', {}, name), el('span', { 'aria-hidden': 'true' }, '›'));
     return link;
   });
+  const pendingByKey = outboxLookup(kind);
   const records = items.map(item => {
-    const op = operation(kind, item);
+    const op = pendingByKey.get(keyOf(kind, item));
     const badge = recordBadge(kind, item, op);
     const heading = item.title;
     const snippet = matches?.get(item);
     const summary = snippet || (kind === 'articles' ? item.excerpt : item.notes);
-    const metadata = [kind === 'todos' ? item.dueDay : dateLabel(item.createdAt || item.updatedAt), badge].filter(Boolean);
+    const metadata = (kind === 'todos'
+      ? [item.completedAt ? '已完成' : '未完成', item.dueDay, badge]
+      : [dateLabel(item.createdAt || item.updatedAt), badge]).filter(Boolean);
     const record = button('', () => detail(kind, item), { class: 'record', 'data-browse-key': `record:${keyOf(kind, item)}` });
     record.append(
       el('strong', { class: 'record-title' }, heading),
@@ -1183,6 +1331,7 @@ function recordList(container, articleDirectory) {
 }
 
 function render({ restore = false } = {}) {
+  clearTimeout(searchDebounceTimer);
   if (!restore && renderedBrowsing === browsing) storeBrowsingPosition();
   renderedBrowsing = browsing;
   const active = browsing.tab;
@@ -1202,28 +1351,48 @@ function render({ restore = false } = {}) {
     if (event.isComposing || browsing.queries[active] === event.target.value) return;
     storeBrowsingPosition();
     browsing.queries[active] = event.target.value;
-    refreshSearch();
+    clearTimeout(searchDebounceTimer);
+    if (!browsing.queries[active].trim()) {
+      refreshSearch();
+    } else {
+      searchDebounceTimer = setTimeout(refreshSearch, 150);
+    }
   };
-  const search = el('input', { class: 'search', type: 'search', 'aria-label': searchLabel, placeholder: searchLabel,
-    value: browsing.queries[active], oninput: setQuery, oncompositionend: setQuery });
+  const search = el('input', { class: 'search', type: 'search', enterkeyhint: 'search', 'aria-label': searchLabel, placeholder: searchLabel,
+    value: browsing.queries[active], oninput: setQuery, oncompositionend: setQuery,
+    onkeydown: event => {
+      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        search.blur();
+      }
+    } });
   function refreshSearch() {
     if (scope) {
       scope.hidden = !browsing.folder || !browsing.queries.articles.trim();
       for (const control of scope.children) control.setAttribute('aria-pressed', control.dataset.scope === browsing.scope);
     }
-    recordList(list, articleDirectory);
+    recordList(list, articleDirectory, () => {
+      search.value = '';
+      search.dispatchEvent(new Event('input'));
+      search.focus({ preventScroll: true });
+    });
     restoreBrowsingPosition();
     saveBrowsingState(state.pairing?.workspaceID, browsing);
   }
   const connectButton = button(state.pairing ? '配对设置' : '连接 Mac', pairing, { class: 'quiet' });
-  const privacyButton = button(privacyModeEnabled ? '隐私模式已开启' : '隐私模式', () => {
-    privacyModeEnabled = !privacyModeEnabled;
-    if (!privacyModeEnabled) {
-      browsing.queries.articles = '';
-      browsing.queries.moments = '';
+  const privacyButton = button('显示私密内容', () => {
+    storeBrowsingPosition();
+    if (privacyModeEnabled) {
+      browsing = publicBrowsing;
+      publicBrowsing = null;
       notice = '';
+    } else {
+      publicBrowsing = browsing;
+      browsing = privateBrowsingState(browsing);
     }
+    privacyModeEnabled = !privacyModeEnabled;
     render({ restore: true });
+    root.querySelector('.header-actions [aria-pressed]').focus({ preventScroll: true });
   }, { class: 'quiet', 'aria-pressed': String(privacyModeEnabled) });
   const heading = el('header', { class: 'top' },
     el('div', { class: 'brand' }, el('img', { class: 'brand-icon', src: appIcon, alt: '' }), 'LeonBook'),
@@ -1232,7 +1401,7 @@ function render({ restore = false } = {}) {
   const statusDetail = el('span', { class: 'sync-summary-detail muted' });
   const status = button('', syncStatus, { class: 'sync-summary', 'aria-haspopup': 'dialog' });
   status.append(el('span', {}, statusTitle, statusDetail), el('span', { 'aria-hidden': 'true' }, '›'));
-  const newButton = button('＋ 新建', () => edit(active), { class: 'primary' });
+  const newButton = button(createLabels[active], () => edit(active), { class: 'primary' });
   draftButton = active === 'articles' ? button('本地草稿', openArticleDrafts, { class: 'local-drafts-button' }) : null;
   const listActions = el('div', { class: 'list-actions' }, draftButton ?? '', newButton);
   const tabs = el('nav', { class: 'tabs', 'aria-label': '资料分类' }, Object.entries(labels).map(([kind, label]) =>
@@ -1241,6 +1410,7 @@ function render({ restore = false } = {}) {
       storeBrowsingPosition();
       browsing.tab = kind;
       render({ restore: true });
+      root.querySelector('.tabs [aria-current]').focus({ preventScroll: true });
     }, { 'aria-current': kind === active ? 'page' : null })));
   root.replaceChildren(heading, el('main', {}, status,
     el('div', { class: 'list-head' }, el('h1', {}, labels[active]), listActions),
@@ -1258,7 +1428,7 @@ function render({ restore = false } = {}) {
     if (refreshRecords) {
       if (list.hasChildNodes()) storeBrowsingPosition();
       if (breadcrumbs) {
-        articleDirectory = buildArticleDirectory(visibleRecords('articles'), state.articleFolders ?? []);
+        articleDirectory = cachedArticleDirectory();
         while (!articleDirectory.has(browsing.folder)) browsing.folder = parentFolderPath(browsing.folder);
         renderArticleBreadcrumbs(breadcrumbs);
       }

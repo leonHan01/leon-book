@@ -161,6 +161,7 @@ final class PhotoLibraryTests {
         try photoExpect(model.errorMessage == nil && changes == 1, "internal drop should complete successfully")
         try photoExpect(model.photos.count == 2 && model.photos.allSatisfy { $0.albumID == album.id }, "dragging a selection must move every selected photo")
         try photoExpect(model.selection.isEmpty, "moving a selection should clear hidden selections")
+        try photoExpect(model.lastAction?.contains(album.name) == true, "move feedback must name the destination album")
         await model.receiveDrop([provider], to: nil) { changes += 1 }
         try photoExpect(model.photos.allSatisfy { $0.albumID == nil }, "dropping on Unfiled must remove album membership")
 

@@ -22,7 +22,7 @@ struct DashboardModuleContent: View {
             if module.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 placeholder("写下想放在首页的内容")
             } else {
-                MarkdownArticleBody(body: module.text, store: model.store, articleLinks: model.articles,
+                MarkdownArticleBody(body: module.text, store: model.store, articleLinkCollection: model.articleLinkCollection,
                                     onOpenArticle: model.openArticleLink)
             }
         case .image, .audio, .video:
@@ -166,7 +166,7 @@ private struct DashboardArticleContent: View {
                 else { NSWorkspace.shared.open(url) }
             })
         } else {
-            MarkdownArticleBody(body: article.body, store: model.store, articleLinks: model.articles,
+            MarkdownArticleBody(body: article.body, store: model.store, articleLinkCollection: model.articleLinkCollection,
                                 sourceRelativePath: article.sourceRelativePath, rootArticleSlug: slug,
                                 onOpenArticle: model.openArticleLink)
         }
@@ -194,6 +194,7 @@ private struct DashboardTodoContent: View {
     }
 
     var body: some View {
+        let projection = self.projection
         VStack(alignment: .leading, spacing: 14) {
             if !model.isTodoModuleEnabled {
                 Label("待办功能已停用，可在设置中启用。", nativeIcon: "checklist")

@@ -50,7 +50,6 @@ extension NativeAppModel {
 
     func schedulePostSaveArticleRefresh(_ saved: NativeArticle, resourcesChanged: Bool) {
         articlePostSaveTask?.cancel()
-        let activeStore = store
         let workspace = workspaceGeneration
         articlePostSaveTask = Task { [weak self] in
             guard let self else { return }
@@ -74,7 +73,7 @@ extension NativeAppModel {
             }
             do {
                 if resourcesChanged {
-                    self.workspaceResources = try await activeStore.listWorkspaceResources()
+                    try await self.reloadWorkspaceResources()
                 }
                 guard !Task.isCancelled,
                       workspace == self.workspaceGeneration,
@@ -481,7 +480,8 @@ extension NativeAppModel {
         _ summary: NativeArticleSummary,
         disposition: NativeArticleOpenDisposition,
         recordsPageView: Bool,
-        persistsNavigation: Bool = true
+        persistsNavigation: Bool = true,
+        showsReader: Bool = true
     ) async throws -> Bool {
         articleNavigationGeneration += 1
         let navigationGeneration = articleNavigationGeneration
@@ -508,8 +508,10 @@ extension NativeAppModel {
         selectedArticleRelations = .empty
         articleComments = []
         pendingArticleCommentSelection = nil
-        recordRecentArticle(summary.slug)
-        section = .reader
+        if showsReader {
+            recordRecentArticle(summary.slug)
+            section = .reader
+        }
         if persistsNavigation {
             persistArticleNavigationState()
         }
@@ -626,9 +628,11 @@ extension NativeAppModel {
             promptToMoveWorkspaceResources([resource])
             return
         }
+        let workspace = workspaceGeneration
         Task {
             do {
-                workspaceResources = try await store.listWorkspaceResources()
+                try await reloadWorkspaceResources()
+                guard workspace == workspaceGeneration else { return }
                 guard let resourceID = workspaceResourceID(articleSlug: summary.slug),
                       let resource = workspaceResource(id: resourceID) else {
                     errorMessage = NativeLocalization.text("无法在文件资源树中定位这篇文章。请刷新后重试。")

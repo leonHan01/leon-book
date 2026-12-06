@@ -133,7 +133,6 @@ extension NativeAppModel {
         articlePostSaveTask?.cancel()
         articleNavigationPersistenceTask?.cancel()
         compatibilityExportTask?.cancel()
-        workspaceAncillaryLoadTask?.cancel()
         articleListSearchTask?.cancel()
         globalSearchTask?.cancel()
         momentSearchTask?.cancel()

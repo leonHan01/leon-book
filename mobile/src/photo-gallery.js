@@ -20,7 +20,7 @@ function control(text, label, className, click) {
 export function showPhotoGallery(photos, startIndex, loadPhoto, onClose) {
   const dialog = document.createElement('dialog');
   dialog.className = 'photo-gallery';
-  dialog.setAttribute('aria-label', '微博图片');
+  dialog.setAttribute('aria-label', '图片查看器');
   const stage = document.createElement('div');
   stage.className = 'photo-gallery-stage';
   const image = document.createElement('img');
@@ -37,9 +37,12 @@ export function showPhotoGallery(photos, startIndex, loadPhoto, onClose) {
   toolbar.className = 'photo-gallery-toolbar';
   const counter = document.createElement('span');
   counter.setAttribute('aria-live', 'polite');
+  const zoom = control('放大', '放大图片', 'photo-gallery-control photo-gallery-zoom', () => {
+    setView(view.scale > 1 ? 1 : 2, 0, 0);
+  });
   const close = control('关闭', '关闭图片查看器', 'photo-gallery-control photo-gallery-close', () => dialog.close());
   close.autofocus = true;
-  toolbar.append(counter, close);
+  toolbar.append(zoom, counter, close);
   const previous = control('‹', '上一张', 'photo-gallery-control photo-gallery-previous', () => step(-1));
   const next = control('›', '下一张', 'photo-gallery-control photo-gallery-next', () => step(1));
   previous.hidden = next.hidden = photos.length < 2;
@@ -63,6 +66,10 @@ export function showPhotoGallery(photos, startIndex, loadPhoto, onClose) {
       ? Math.min(width / image.naturalWidth, height / image.naturalHeight) : 0;
     const limitX = Math.max(0, (image.naturalWidth * fit * scale - width) / 2);
     const limitY = Math.max(0, (image.naturalHeight * fit * scale - height) / 2);
+    if ((view.scale > 1) !== (scale > 1)) {
+      zoom.textContent = scale > 1 ? '适屏' : '放大';
+      zoom.setAttribute('aria-label', scale > 1 ? '恢复适屏大小' : '放大图片');
+    }
     view = { scale, x: clamp(x, -limitX, limitX), y: clamp(y, -limitY, limitY) };
     paint();
   }
@@ -78,6 +85,7 @@ export function showPhotoGallery(photos, startIndex, loadPhoto, onClose) {
     image.onload = image.onerror = null;
     image.removeAttribute('src');
     image.hidden = true;
+    zoom.disabled = true;
     if (url) URL.revokeObjectURL(url);
     url = undefined;
   }
@@ -113,11 +121,12 @@ export function showPhotoGallery(photos, startIndex, loadPhoto, onClose) {
       image.onload = () => {
         message.hidden = true;
         image.hidden = false;
+        zoom.disabled = false;
         setView(1, 0, 0);
       };
       image.onerror = () => {
         releaseImage();
-        status.textContent = '手机暂无法预览这张图片。';
+        status.textContent = '手机无法预览这张图片，可返回详情页从「附件」导出原文件。';
       };
       image.src = url;
     } catch (error) {

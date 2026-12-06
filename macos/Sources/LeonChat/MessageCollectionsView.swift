@@ -133,25 +133,53 @@ private struct CollectionText:View {
         #endif
     }
 }
+#if os(macOS)
+private struct SendableCollectionImage: @unchecked Sendable {
+    let image: NSImage?
+}
+#else
+private struct SendableCollectionImage: @unchecked Sendable {
+    let image: UIImage?
+}
+#endif
+
 @MainActor
 private struct CollectionImage:View {
-    @ObservedObject var store:ChatStore
+    let store:ChatStore
     let favorite:Int64
     let image:String
-    @State private var bytes:Data?
+    #if os(macOS)
+    @State private var decodedImage:NSImage?
+    #else
+    @State private var decodedImage:UIImage?
+    #endif
     @State private var failed=false
     @State private var attempt=0
     var body:some View {
         Group {
-            if let bytes {
+            if let decodedImage {
                 #if os(macOS)
-                if let image=NSImage(data:bytes) {Image(nsImage:image).resizable().scaledToFit().frame(maxHeight:420)}
+                Image(nsImage:decodedImage).resizable().scaledToFit().frame(maxHeight:420)
                 #else
-                if let image=UIImage(data:bytes) {Image(uiImage:image).resizable().scaledToFit().frame(maxHeight:420)}
+                Image(uiImage:decodedImage).resizable().scaledToFit().frame(maxHeight:420)
                 #endif
             } else if failed {Button("图片加载失败，点击重试") {attempt+=1}}
             else {ProgressView().frame(height:70)}
-        }.task(id:attempt) {do {failed=false;bytes=try await store.favoriteImage(favorite,image:image)} catch {failed=true}}
+        }.task(id:attempt) {
+            do {
+                failed=false
+                let bytes=try await store.favoriteImage(favorite,image:image)
+                guard !Task.isCancelled else {return}
+                #if os(macOS)
+                decodedImage=await Task.detached(priority:.userInitiated) {SendableCollectionImage(image:NSImage(data:bytes))}.value.image
+                #else
+                decodedImage=await Task.detached(priority:.userInitiated) {SendableCollectionImage(image:UIImage(data:bytes))}.value.image
+                #endif
+                if decodedImage == nil {failed=true}
+            } catch {
+                if !Task.isCancelled {failed=true}
+            }
+        }
     }
 }
 

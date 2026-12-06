@@ -2,6 +2,47 @@ import AppKit
 import Foundation
 
 extension NativeAppModel {
+    var articleLibraryLocation: NativeArticleLibraryLocation {
+        NativeArticleLibraryLocation(workspace: store.rootURL.path, sourceDirectory: markdownSourceDirectoryPath)
+    }
+
+    func acceptsArticleDrop(from origin: NativeArticleLibraryLocation) -> Bool {
+        guard !isMarkdownSourceReadOnly else { return false }
+        guard origin == articleLibraryLocation else {
+            errorMessage = NativeLocalization.text("请在项目所属的文章目录内移动。")
+            return false
+        }
+        return true
+    }
+
+    var needsWorkspaceResourceRefresh: Bool {
+        section.showsArticleDirectory || loadedAncillaryDomains.contains(.articleDirectory)
+            || ancillaryDomainTasks[.articleDirectory] != nil
+    }
+
+    func reloadWorkspaceResources() async throws {
+        try Task.checkCancellation()
+        let workspace = workspaceGeneration
+        let activeStore = store
+        workspaceResourceLoadGeneration += 1
+        let request = workspaceResourceLoadGeneration
+        func isCurrent() -> Bool {
+            !Task.isCancelled && workspace == workspaceGeneration && activeStore === store
+                && request == workspaceResourceLoadGeneration
+        }
+        let loadingID = loadingOperations.begin(.resources)
+        defer { loadingOperations.end(loadingID) }
+        do {
+            let resources = try await activeStore.listWorkspaceResources()
+            guard isCurrent() else { return }
+            workspaceResources = resources
+            loadedAncillaryDomains.insert(.articleDirectory)
+        } catch {
+            guard isCurrent() else { return }
+            throw error
+        }
+    }
+
     var workspaceResourceIndex: NativeWorkspaceResourceIndex {
         if let cachedWorkspaceResourceIndex { return cachedWorkspaceResourceIndex }
         let index = NativeWorkspaceResourceIndex(roots: workspaceResources)
@@ -70,16 +111,20 @@ extension NativeAppModel {
             return
         }
         let destination = joinedWorkspacePath(parentPath, name)
-
+        let activeStore = store, generation = workspaceGeneration
         let loadingID = loadingOperations.begin(.resources)
         Task {
             defer { loadingOperations.end(loadingID) }
             do {
-                try await store.createWorkspaceFolder(relativePath: destination)
-                workspaceResources = try await store.listWorkspaceResources()
+                guard generation == workspaceGeneration else { return }
+                try await activeStore.createWorkspaceFolder(relativePath: destination)
+                guard generation == workspaceGeneration else { return }
+                try await reloadWorkspaceResources()
+                guard generation == workspaceGeneration else { return }
                 scheduleBackup()
                 errorMessage = nil
             } catch {
+                guard generation == workspaceGeneration else { return }
                 errorMessage = error.localizedDescription
             }
         }
@@ -195,23 +240,28 @@ extension NativeAppModel {
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        let activeStore = store, generation = workspaceGeneration
         let loadingID = loadingOperations.begin(.resources)
         Task {
             defer { loadingOperations.end(loadingID) }
             do {
-                _ = try await store.trashWorkspaceSourceItems(
+                guard generation == workspaceGeneration else { return }
+                _ = try await activeStore.trashWorkspaceSourceItems(
                     relativePaths: eligible.compactMap(\.sourceRelativePath)
                 )
+                guard generation == workspaceGeneration else { return }
                 try await reloadAfterArticleLibraryMutation(
                     refreshesTrash: true,
                     refreshesSelectedArticle: true
                 )
+                guard generation == workspaceGeneration else { return }
                 reconcileArticleNavigationAfterWorkspaceMutation()
                 scheduleBackup()
                 errorMessage = nil
             } catch {
+                guard generation == workspaceGeneration else { return }
                 errorMessage = error.localizedDescription
-                workspaceResources = (try? await store.listWorkspaceResources()) ?? workspaceResources
+                try? await reloadWorkspaceResources()
             }
         }
     }
@@ -228,27 +278,27 @@ extension NativeAppModel {
 
     private func performWorkspaceResourceMoves(_ moves: [NativeWorkspaceResourceMove]) {
         guard !moves.isEmpty else { return }
-        let retargetedFolderPath = retargetedSelectedFolderPath(after: moves)
-        let retargetedDraftFolderPath = retargetedWorkspaceFolderPath(
-            pendingNewArticleFolderPath,
-            after: moves
-        )
+        let activeStore = store, generation = workspaceGeneration
         let loadingID = loadingOperations.begin(.resources)
         Task {
             defer { loadingOperations.end(loadingID) }
             do {
-                _ = try await store.moveWorkspaceSourceItems(moves)
+                guard generation == workspaceGeneration else { return }
+                _ = try await activeStore.moveWorkspaceSourceItems(moves)
+                guard generation == workspaceGeneration else { return }
                 try await reloadAfterArticleLibraryMutation(
                     refreshesSelectedArticle: true
                 )
-                selectedArticleFolderPath = retargetedFolderPath
-                pendingNewArticleFolderPath = retargetedDraftFolderPath
+                guard generation == workspaceGeneration else { return }
+                selectedArticleFolderPath = retargetedWorkspaceFolderPath(selectedArticleFolderPath, after: moves)
+                pendingNewArticleFolderPath = retargetedWorkspaceFolderPath(pendingNewArticleFolderPath, after: moves)
                 reconcileArticleNavigationAfterWorkspaceMutation()
                 scheduleBackup()
                 errorMessage = nil
             } catch {
+                guard generation == workspaceGeneration else { return }
                 errorMessage = error.localizedDescription
-                workspaceResources = (try? await store.listWorkspaceResources()) ?? workspaceResources
+                try? await reloadWorkspaceResources()
             }
         }
     }
@@ -276,12 +326,6 @@ extension NativeAppModel {
             if section == .reader { section = .articles }
         }
         persistArticleNavigationState()
-    }
-
-    private func retargetedSelectedFolderPath(
-        after moves: [NativeWorkspaceResourceMove]
-    ) -> String? {
-        retargetedWorkspaceFolderPath(selectedArticleFolderPath, after: moves)
     }
 
     private func retargetedWorkspaceFolderPath(

@@ -280,7 +280,11 @@ struct EditorDocumentAnalysis: @unchecked Sendable {
 
     init(source: String) {
         self.source = source
-        document = NativeMarkdownArticleDocumentCache.shared.document(for: source)
+        // Rich HTML articles render in WKWebView and use RichArticleOutline.js;
+        // skip the Markdown document parse and avoid polluting the shared reader cache.
+        document = RichArticleDocument.isHTML(source)
+            ? NativeMarkdownArticleDocument(markdown: "")
+            : NativeMarkdownArticleDocumentCache.shared.document(for: source)
         wikiReferences = NativeArticleLink.parsedReferences(in: source)
         wordCount = NativeWritingMetrics.characterCount(of: source)
     }

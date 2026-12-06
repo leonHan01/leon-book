@@ -49,7 +49,7 @@ struct MarkdownMessageView: View, Equatable {
     }
 
     private var nativeBody: some View {
-        let document = MessageMarkdown(source)
+        let document = MessageMarkdown.cached(source)
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(document.blocks) { block in
                 HStack(alignment: .top, spacing: 8) {
@@ -200,14 +200,27 @@ struct MarkdownMessageView: View, Equatable {
 private struct MarkdownTableLayout: Layout {
     let widths: [CGFloat]
 
-    // Measurement and placement use the same row heights, keeping every cell
-    // inside the table bounds reported to the surrounding message layout.
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        CGSize(width: widths.reduce(0, +), height: rowHeights(subviews).reduce(0, +))
+    struct Cache {
+        var heights: [CGFloat]?
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let heights = rowHeights(subviews)
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.heights = nil
+    }
+
+    // Measurement and placement use the same row heights, keeping every cell
+    // inside the table bounds reported to the surrounding message layout.
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let heights = resolvedRowHeights(subviews, cache: &cache)
+        return CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let heights = resolvedRowHeights(subviews, cache: &cache)
         var y = bounds.minY
         for row in heights.indices {
             var x = bounds.minX
@@ -220,6 +233,13 @@ private struct MarkdownTableLayout: Layout {
             }
             y += heights[row]
         }
+    }
+
+    private func resolvedRowHeights(_ subviews: Subviews, cache: inout Cache) -> [CGFloat] {
+        if let heights = cache.heights { return heights }
+        let heights = rowHeights(subviews)
+        cache.heights = heights
+        return heights
     }
 
     private func rowHeights(_ subviews: Subviews) -> [CGFloat] {

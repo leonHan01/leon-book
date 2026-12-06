@@ -9,9 +9,11 @@ struct ChatSearchView: View {
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
     let title: String
+    let opensAtMessage: Bool
     let openRoom: (String) -> Void
     init(store: ChatStore, room: String? = nil, title: String = "全部聊天记录", initialHit:ChatSearchHit? = nil, openRoom: @escaping (String) -> Void) {
         self.store = store; self.title = title; self.openRoom = openRoom
+        opensAtMessage = initialHit != nil
         _selected=State(initialValue:initialHit)
         _search = StateObject(wrappedValue: ChatSearchState(room: room, fetch: store.searchMessages))
     }
@@ -19,9 +21,12 @@ struct ChatSearchView: View {
         ZStack {
             // Keep the result list mounted so returning from a match preserves its scroll position.
             VStack(spacing: 0) { searchHeader; Divider(); resultList }
+                .disabled(selected != nil)
                 .opacity(selected == nil ? 1 : 0).allowsHitTesting(selected == nil).accessibilityHidden(selected != nil)
             if let hit = selected {
-                ChatSearchHistoryView(store: store, hit: hit, back: { selected = nil }, enter: {
+                ChatSearchHistoryView(store: store, hit: hit, opensAtMessage: opensAtMessage, back: {
+                    if opensAtMessage { dismiss() } else { selected = nil; focused = true }
+                }, enter: {
                     if let room = hit.message.conversationId { dismiss(); openRoom(room) }
                 }).id(hit.id)
             }
@@ -52,7 +57,7 @@ struct ChatSearchView: View {
                             .buttonStyle(.plain).accessibilityLabel("清除搜索词")
                     }
                 }.padding(11).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-                Button("取消") { dismiss() }.foregroundStyle(.green)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).foregroundStyle(.green)
             }
         }.padding(16)
     }
@@ -133,16 +138,21 @@ private struct ChatSearchHistoryView: View {
     @ObservedObject var store: ChatStore
     @StateObject private var history: ChatSearchHistory
     @State private var followAnchor = true
+    let opensAtMessage: Bool
     let back: () -> Void
     let enter: () -> Void
-    init(store: ChatStore, hit: ChatSearchHit, back: @escaping () -> Void, enter: @escaping () -> Void) {
+    init(store: ChatStore, hit: ChatSearchHit, opensAtMessage: Bool, back: @escaping () -> Void, enter: @escaping () -> Void) {
         self.store = store; self.back = back; self.enter = enter
+        self.opensAtMessage = opensAtMessage
         _history = StateObject(wrappedValue: ChatSearchHistory(hit: hit, fetch: store.searchHistory))
     }
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button(action: back) { Label("搜索结果", systemImage: "chevron.left") }
+                Button(action: back) {
+                    if opensAtMessage { Text("关闭") } else { Label("搜索结果", systemImage: "chevron.left") }
+                }
+                .keyboardShortcut(.cancelAction)
                 Spacer(minLength: 8)
                 Text(history.hit.conversationName).font(.headline).lineLimit(1)
                 Spacer(minLength: 8)
@@ -197,8 +207,12 @@ private struct ChatSearchHistoryView: View {
     @ViewBuilder private func originalMessage(_ message: Message, width: CGFloat, resized: @escaping () -> Void) -> some View {
         #if os(macOS)
         VStack(alignment: .leading, spacing: 8) {
+            ForEach(message.documents ?? []) { document in DocumentCard(store: store, document: document) }
             ForEach(message.images ?? []) { image in ChatImageView(store: store, imageId: image.id) }
             if !message.text.isEmpty { MarkdownMessageView(message.text, mine: false) }
+            if let quote = message.quote, let room = message.conversationId ?? history.hit.message.conversationId {
+                QuoteCard(store: store, quote: quote, room: room, title: history.hit.conversationName)
+            }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
         #else
         MessageBubble(store: store, message: message, openAgent: { _ in }, availableWidth: width, resized: resized)

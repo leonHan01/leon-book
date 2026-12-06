@@ -15,6 +15,7 @@ final class NativeMediaLibraryModel: ObservableObject {
     }
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
+    @Published private(set) var lastAction: String?
     @Published var filter: NativeMediaLibraryFilter = .all { didSet { cachedVisibleItems = nil } }
     @Published var search = "" { didSet { cachedVisibleItems = nil } }
     @Published var sort: NativeMediaLibrarySort = .newest { didSet { cachedVisibleItems = nil } }
@@ -37,6 +38,10 @@ final class NativeMediaLibraryModel: ObservableObject {
 
     func itemCount(in scope: NativeMediaLibraryScope) -> Int {
         scope == .all ? items.count : groupCounts[scope.groupID, default: 0]
+    }
+
+    private func groupName(_ id: String?) -> String {
+        groups.first { $0.id == id }?.name ?? NativeLocalization.text("默认分组")
     }
 
     var title: String {
@@ -68,10 +73,15 @@ final class NativeMediaLibraryModel: ObservableObject {
         guard !urls.isEmpty else { return }
         let groupID = scope.groupID
         await perform {
-            try await self.store.importLibraryMedia(urls, toGroup: groupID)
-            onChange()
-            try await self.reload()
+            try await self.importFiles(urls, to: groupID, onChange: onChange)
         }
+    }
+
+    private func importFiles(_ urls: [URL], to groupID: String?, onChange: () -> Void) async throws {
+        try await store.importLibraryMedia(urls, toGroup: groupID)
+        lastAction = NativeLocalization.text("已导入 \(urls.count) 个文件到「\(groupName(groupID))」。")
+        onChange()
+        try await reload()
     }
 
     func acceptDrop(_ providers: [NSItemProvider], onChange: @escaping () -> Void) -> Bool {
@@ -95,9 +105,7 @@ final class NativeMediaLibraryModel: ObservableObject {
                     }
                     if !urls.contains(url) { urls.append(url) }
                 }
-                try await self.store.importLibraryMedia(urls, toGroup: groupID)
-                onChange()
-                try await self.reload()
+                try await self.importFiles(urls, to: groupID, onChange: onChange)
             }
         }
         return true
@@ -137,9 +145,9 @@ final class NativeMediaLibraryModel: ObservableObject {
         let alert = NSAlert()
         alert.messageText = localized(NativeLocalization.text("删除影音分组"))
         alert.informativeText = group.name + "\n\n" + localized(NativeLocalization.text("分组内的影音会移入默认分组，文件和文章引用会保留。"))
-        alert.addButton(withTitle: localized("删除分组"))
         alert.addButton(withTitle: localized("取消"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: localized("删除分组")).hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         Task { await deleteGroup(group, onChange: onChange) }
     }
 
@@ -154,6 +162,7 @@ final class NativeMediaLibraryModel: ObservableObject {
     func move(_ media: [NativeMedia], to groupID: String?, onChange: () -> Void) async {
         await perform {
             try await self.store.moveLibraryMedia(media, toGroup: groupID)
+            self.lastAction = NativeLocalization.text("已将 \(media.count) 个文件移到「\(self.groupName(groupID))」。")
             onChange()
             let ids = Set(self.items.map(\.id))
             try await self.reload(reuseFiles: media.allSatisfy { ids.contains($0.url) })
@@ -172,11 +181,13 @@ final class NativeMediaLibraryModel: ObservableObject {
         guard !isBusy else { throw NativeStoreError.fileSystem(NativeLocalization.text("影音库正在处理其他操作，请稍后重试。")) }
         isBusy = true
         defer { isBusy = false }
+        lastAction = nil
         let saved = try await store.saveMediaIntroduction(introduction, for: item.media)
         items = items.map {
             $0.id == item.id ? NativeLibraryMedia(media: $0.media, modifiedAt: $0.modifiedAt,
                                                  introduction: saved, groupID: $0.groupID) : $0
         }
+        lastAction = NativeLocalization.text("影音介绍已保存。")
         onChange()
     }
 
@@ -195,6 +206,7 @@ final class NativeMediaLibraryModel: ObservableObject {
 
     private func perform(_ operation: () async throws -> Void) async {
         guard !isBusy else { return }
+        lastAction = nil
         isBusy = true
         defer { isBusy = false }
         do {

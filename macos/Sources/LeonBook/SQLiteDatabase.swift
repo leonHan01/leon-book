@@ -52,8 +52,15 @@ final class SQLiteDatabase {
         handle = openedHandle
         sqlite3_busy_timeout(openedHandle, 5_000)
         do {
-            let journalMode = Self.prefersDurableJournal(for: url) ? "DELETE" : "WAL"
+            let prefersDurable = Self.prefersDurableJournal(for: url)
+            let journalMode = prefersDurable ? "DELETE" : "WAL"
             try execute("PRAGMA journal_mode = \(journalMode)")
+            if !prefersDurable {
+                try execute("PRAGMA synchronous = NORMAL")
+                try execute("PRAGMA mmap_size = 134217728")
+            }
+            try execute("PRAGMA temp_store = MEMORY")
+            try execute("PRAGMA cache_size = -32768")
             try execute("PRAGMA foreign_keys = ON")
         } catch {
             sqlite3_close_v2(openedHandle)
@@ -64,6 +71,11 @@ final class SQLiteDatabase {
 
     deinit {
         close()
+    }
+
+    var totalChanges: Int {
+        guard let handle else { return 0 }
+        return Int(sqlite3_total_changes(handle))
     }
 
     func close() {

@@ -62,6 +62,11 @@ struct NativeArticleLinkCollection: @unchecked Sendable {
         identityIndex = NativeArticleLinkIdentityIndex(articles)
     }
 
+    init(articles: [NativeArticleSummary], identityIndex: NativeArticleLinkIdentityIndex) {
+        self.articles = articles
+        self.identityIndex = identityIndex
+    }
+
     func resolve(_ reference: String) -> NativeArticleSummary? {
         identityIndex.resolve(reference)
     }

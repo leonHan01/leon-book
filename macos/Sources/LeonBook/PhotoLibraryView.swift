@@ -47,8 +47,8 @@ struct NativePhotoLibraryView: View {
             HStack {
                 Text("相册").font(.title2.weight(.semibold))
                 Spacer()
-                Button { library.editAlbum(onChange: changed) } label: { NativeIcon.image("plus") }
-                    .buttonStyle(.plain)
+                Button { library.editAlbum(onChange: changed) } label: { Label("新建", nativeIcon: "plus") }
+                    .controlSize(.small)
                     .help("新建相册")
                     .accessibilityLabel("新建相册")
                     .disabled(library.isBusy)
@@ -63,10 +63,7 @@ struct NativePhotoLibraryView: View {
                     ForEach(library.albums) { album in
                         albumRow(album.name, icon: "rectangle.stack", scope: .album(album.id),
                                  count: library.photoCount(in: album.id))
-                            .contextMenu {
-                                Button("重命名相册…") { library.editAlbum(album, onChange: changed) }
-                                Button("删除相册…", role: .destructive) { library.deleteAlbum(album, onChange: changed) }
-                            }
+                            .contextMenu { albumActions(album) }
                     }
                     if library.albums.isEmpty {
                         Text("新建相册后，将图片拖到相册名称上即可归类。")
@@ -77,10 +74,6 @@ struct NativePhotoLibraryView: View {
                 }
                 .padding(.horizontal, 10)
             }
-            Button { library.editAlbum(onChange: changed) } label: { Label("新建相册", nativeIcon: "plus") }
-                .buttonStyle(.plain)
-                .padding(16)
-                .disabled(library.isBusy)
         }
         .frame(width: 205)
         .background(appPalette.surface)
@@ -94,6 +87,12 @@ struct NativePhotoLibraryView: View {
                             drop: { library.acceptDrop($0, to: scope.albumID, onChange: changed) })
     }
 
+    @ViewBuilder
+    private func albumActions(_ album: NativePhotoAlbum) -> some View {
+        Button("重命名相册…") { library.editAlbum(album, onChange: changed) }
+        Button("删除相册…", role: .destructive) { library.deleteAlbum(album, onChange: changed) }
+    }
+
     private var toolbar: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
@@ -104,8 +103,13 @@ struct NativePhotoLibraryView: View {
                 }
                 Spacer(minLength: 8)
                 if library.isBusy { ProgressView().controlSize(.small) }
+                if let album = library.albums.first(where: { $0.id == library.scope.albumID }) {
+                    Menu("管理相册") { albumActions(album) }
+                        .fixedSize().disabled(library.isBusy)
+                }
                 Button { Task { await library.load() } } label: { NativeIcon.image("arrow.clockwise") }
                     .help("刷新图片")
+                    .accessibilityLabel("刷新图片")
                     .disabled(library.isBusy)
                 Button { library.importPhotos(onChange: changed) } label: { Label("导入图片", nativeIcon: "plus") }
                     .disabled(library.isBusy)
@@ -134,11 +138,18 @@ struct NativePhotoLibraryView: View {
                 ProgressView("正在加载图片…")
                     .frame(maxWidth: .infinity, minHeight: 350)
             } else if photos.isEmpty {
+                let scopeCount = library.scope == .all ? library.photos.count : library.photoCount(in: library.scope.albumID)
                 VStack(spacing: 12) {
-                    NativeIcon.image(library.search.isEmpty ? "photo.on.rectangle.angled" : "magnifyingglass", size: 48)
-                    Text(LocalizedStringKey(library.search.isEmpty ? "这里还没有图片" : "没有匹配的图片")).font(.headline)
-                    Text(LocalizedStringKey(library.search.isEmpty ? "从 Finder 拖入图片，或将已有图片拖到左侧相册。" : "试试其他名称，或清除搜索条件。"))
-                        .font(.callout)
+                    if scopeCount > 0 {
+                        NativeIcon.image("magnifyingglass", size: 48)
+                        Text("没有匹配的图片").font(.headline)
+                        Button("清空搜索") { library.search = "" }
+                    } else {
+                        NativeIcon.image("photo.on.rectangle.angled", size: 48)
+                        Text("这里还没有图片").font(.headline)
+                        Text("从 Finder 拖入图片，或将已有图片拖到左侧相册。").font(.callout)
+                        Button("导入图片") { library.importPhotos(onChange: changed) }
+                    }
                 }
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, minHeight: 350)
@@ -160,9 +171,15 @@ struct NativePhotoLibraryView: View {
         }
     }
 
+    private var tilePixelSize: Int {
+        if tileSize <= 140 { return 288 }
+        if tileSize <= 200 { return 416 }
+        return 544
+    }
+
     private func photoTile(_ photo: NativeLibraryPhoto, photos: [NativeLibraryPhoto]) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            NativePhotoThumbnail(media: photo.media, store: library.store, pixelSize: 600)
+            NativePhotoThumbnail(media: photo.media, store: library.store, pixelSize: tilePixelSize)
                 .frame(height: CGFloat(tileSize) * 0.8)
                 .frame(maxWidth: .infinity)
                 .background(appPalette.surfaceSecondary)
@@ -172,7 +189,7 @@ struct NativePhotoLibraryView: View {
                         NativeIcon.image("checkmark", size: NativeIcon.Size.metadata)
                             .foregroundStyle(.white)
                             .padding(4)
-                            .background(appPalette.accent, in: Circle())
+                            .background(appPalette.buttonBlue, in: Circle())
                             .padding(8)
                     }
                 }
@@ -222,6 +239,10 @@ struct NativePhotoLibraryView: View {
                 Button("取消选择") { library.selection = [] }
             }
             Spacer()
+            if let action = library.lastAction, library.selection.isEmpty {
+                Label(action, nativeIcon: "checkmark.circle")
+                    .lineLimit(1).help(action)
+            }
             Button("浏览图片") {
                 let photos = visiblePhotos
                 if let photo = photos.first(where: { library.selection.contains($0.id) }) ?? photos.first { open(photo, in: photos) }

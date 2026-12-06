@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import ImageIO
 import SwiftUI
 
 struct NativeVideoThumbnailResult: @unchecked Sendable {
@@ -52,6 +53,13 @@ actor NativeVideoThumbnailPipeline {
 private enum NativeVideoThumbnailDecoder {
     static func load(from url: URL, maxPixelSize: Int) -> NSImage? {
         guard !Task.isCancelled else { return nil }
+        let cachedURL = thumbnailCacheURL(for: url, maxPixelSize: maxPixelSize)
+        if let cached = decodedImage(from: cachedURL) {
+            return cached
+        }
+        if FileManager.default.fileExists(atPath: cachedURL.path) {
+            try? FileManager.default.removeItem(at: cachedURL)
+        }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
@@ -62,7 +70,66 @@ private enum NativeVideoThumbnailDecoder {
             at: CMTime(seconds: 0.5, preferredTimescale: 600),
             actualTime: &actualTime
         ), !Task.isCancelled else { return nil }
+        persistThumbnail(image, at: cachedURL)
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private static func decodedImage(from url: URL) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard FileManager.default.fileExists(atPath: url.path),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private static func thumbnailCacheURL(for sourceURL: URL, maxPixelSize: Int) -> URL {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
+        let fileSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        let modifiedAt = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let signature = "\(sourceURL.standardizedFileURL.path)|\(fileSize)|\(modifiedAt)|\(maxPixelSize)"
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in signature.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.leon-book.macos", isDirectory: true)
+            .appendingPathComponent("video-thumbnails", isDirectory: true)
+            .appendingPathComponent("\(String(hash, radix: 16))-\(maxPixelSize).png")
+    }
+
+    private static func persistThumbnail(_ image: CGImage, at url: URL) {
+        guard !Task.isCancelled else { return }
+        let fileManager = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        let temporaryURL = directory.appendingPathComponent(".\(UUID().uuidString).tmp.png")
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard !fileManager.fileExists(atPath: url.path) else { return }
+            guard let destination = CGImageDestinationCreateWithURL(
+                temporaryURL as CFURL,
+                "public.png" as CFString,
+                1,
+                nil
+            ) else { return }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination) else {
+                try? fileManager.removeItem(at: temporaryURL)
+                return
+            }
+            if fileManager.fileExists(atPath: url.path) {
+                try? fileManager.removeItem(at: temporaryURL)
+            } else {
+                try fileManager.moveItem(at: temporaryURL, to: url)
+            }
+        } catch {
+            try? fileManager.removeItem(at: temporaryURL)
+        }
     }
 }
 

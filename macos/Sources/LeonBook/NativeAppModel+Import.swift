@@ -214,6 +214,8 @@ extension NativeAppModel {
             errorMessage = NativeLocalization.text("请拖入 HTML 文件。")
             return
         }
+        let activeStore = store
+        let generation = workspaceGeneration
         let loadingID = loadingOperations.begin(.resources)
         Task {
             defer { loadingOperations.end(loadingID) }
@@ -221,36 +223,46 @@ extension NativeAppModel {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             var uploaded: [NativeMedia] = []
             var saved = false
+            @MainActor func checkWorkspace() throws {
+                guard generation == workspaceGeneration, activeStore === store else { throw CancellationError() }
+            }
             do {
+                try checkWorkspace()
                 let destination = try NativeArticleDirectoryPolicy.validatedFolderPath(folder)
                 let parsed = try await Task.detached(priority: .userInitiated) {
                     let html = try String(contentsOf: url, encoding: .utf8)
                     return try NativeHTMLArticleImporter.parse(html, fileURL: url)
                 }.value
-                let slug = try await store.allocateSlug(from: parsed.title)
+                try checkWorkspace()
+                let slug = try await activeStore.allocateSlug(from: parsed.title)
                 var body = parsed.body
                 let temporaryDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("leonbook-html-\(UUID().uuidString)", isDirectory: true)
                 try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
                 for (index, image) in parsed.images.enumerated() {
+                    try checkWorkspace()
                     let imageURL = temporaryDirectory.appendingPathComponent("image-\(index).\(image.fileExtension)")
                     try image.data.write(to: imageURL, options: .atomic)
-                    let item = try await store.uploadMedia(fileURL: imageURL, kind: "image", slug: slug)
+                    let item = try await activeStore.uploadMedia(fileURL: imageURL, kind: "image", slug: slug)
                     let media = NativeMedia(kind: item.kind, name: item.name, size: item.size, url: item.url)
                     uploaded.append(media)
                     body = body.replacingOccurrences(of: image.token, with: item.url)
                 }
-                _ = try await store.saveArticle(NativeSaveArticle(
+                try checkWorkspace()
+                _ = try await activeStore.saveArticle(NativeSaveArticle(
                     banner: nil, body: body, category: "Notes", excerpt: "", media: uploaded,
                     slug: slug, status: .draft, tags: [], title: parsed.title, expectedUpdatedAt: nil,
                     sourceRelativePath: "\(destination)/\(slug).html"
                 ))
                 saved = true
+                try checkWorkspace()
                 try await reload()
+                try checkWorkspace()
                 scheduleBackup()
                 errorMessage = nil
             } catch {
-                if !saved { try? await store.discardUnreferencedMedia(uploaded) }
+                if !saved { try? await activeStore.discardUnreferencedMedia(uploaded) }
+                guard generation == workspaceGeneration, activeStore === store else { return }
                 errorMessage = NativeLocalization.text("HTML 导入失败：\(error.localizedDescription)")
             }
         }

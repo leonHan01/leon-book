@@ -70,11 +70,13 @@ public enum FirstPartyPublicationPolicy {
         let title = content.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = content.body.trimmingCharacters(in: .whitespacesAndNewlines)
         switch content.kind {
-        case .article, .question:
+        case .article:
             guard !title.isEmpty else { throw FirstPartyPublicationValidationError.missingTitle }
             guard !body.isEmpty else { throw FirstPartyPublicationValidationError.missingBody }
+        case .question:
+            guard !title.isEmpty else { throw FirstPartyPublicationValidationError.missingTitle }
         case .answer:
-            guard !body.isEmpty else { throw FirstPartyPublicationValidationError.missingBody }
+            guard !body.isEmpty || content.attachmentCount > 0 else { throw FirstPartyPublicationValidationError.missingBody }
         case .moment:
             guard !body.isEmpty || content.attachmentCount > 0 else {
                 throw FirstPartyPublicationValidationError.emptyMoment

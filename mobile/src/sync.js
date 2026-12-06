@@ -15,6 +15,7 @@ export function upgradeSyncState(state) {
 }
 
 export function isPrivateRecord(item) { return item?.isPrivate === true || item?.remoteIsPrivate === true; }
+export const hasConflict = op => ['conflict', 'not_found', 'already_exists', 'workspace_restored'].includes(op?.error?.code);
 
 export function keyOf(kind, item) { return kind === 'articles' ? item.slug : item.id; }
 const invalidPairing = () => new Error('配对信息无效，请扫描或粘贴 LeonBook 显示的配对信息。');
@@ -207,6 +208,23 @@ const snapshotChanged = { code: 'snapshot_changed', message: 'Mac 上的资料�
 const collectionLabels = { articles: '文章', moments: '微博', todos: '待办' };
 const destinationUpgrade = '请升级 Mac 版 LeonBook，再同步指定目录的文章。';
 
+function sameValue(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key) || !sameValue(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 export class SyncEngine {
   constructor(state, persist, rpc) {
     this.state = state;
@@ -315,15 +333,16 @@ export class SyncEngine {
         if (error.code === 'workspace_restored') break;
         continue;
       }
-      const next = structuredClone(this.state);
       const pending = new Set(this.state.outbox.filter(op => op.kind === kind).map(op => op.key));
       const remotePrivacy = new Map(records.map(item => [keyOf(kind, item), item.isPrivate === true]));
-      const previews = next[kind].filter(item => pending.has(keyOf(kind, item))).map(item => {
+      const previews = this.state[kind].filter(item => pending.has(keyOf(kind, item))).map(item => {
         const isPrivate = remotePrivacy.get(keyOf(kind, item));
         return isPrivate !== undefined && isPrivate !== (item.remoteIsPrivate === true)
           ? { ...item, remoteIsPrivate: isPrivate } : item;
       });
-      next[kind] = [...previews, ...records.filter(item => !pending.has(keyOf(kind, item)))];
+      const merged = [...previews, ...records.filter(item => !pending.has(keyOf(kind, item)))];
+      let nextFolders = this.state.articleFolders;
+      let foldersUpdated = false;
       if (kind === 'articles' && identity.supportsArticleFolders) {
         try {
           const response = await this.rpc('read', { ...context, method: 'articles.folders', params: {} });
@@ -331,12 +350,15 @@ export class SyncEngine {
           if (!Array.isArray(response.result) || response.result.some(path => typeof path !== 'string')) {
             throw new Error('Mac 返回的目录格式有误。');
           }
-          next.articleFolders = response.result;
+          nextFolders = response.result;
+          foldersUpdated = !sameValue(this.state.articleFolders, nextFolders);
         } catch (error) {
           if (error.code !== 'method_not_found') failures.push(`文章目录：${error.message}`);
           if (error.code === 'workspace_restored') break;
         }
       }
+      if (sameValue(this.state[kind], merged) && !foldersUpdated) continue;
+      const next = { ...this.state, [kind]: merged, ...(foldersUpdated ? { articleFolders: nextFolders } : {}) };
       await this.commit(next);
     }
     if (failures.length) throw new Error(failures.join('；'));

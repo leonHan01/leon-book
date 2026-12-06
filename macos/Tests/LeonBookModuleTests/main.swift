@@ -219,6 +219,12 @@ struct LeonBookModuleTestsMain {
 
     private static func testPublicationPolicy() throws {
         try FirstPartyPublicationPolicy.validate(.init(kind: .article, title: "Title", body: "Body"))
+        try FirstPartyPublicationPolicy.validate(.init(kind: .question, title: "Title only?", body: " "))
+        try FirstPartyPublicationPolicy.validate(.init(kind: .answer, body: "", attachmentCount: 1))
+        try expect((try? FirstPartyPublicationPolicy.validate(.init(kind: .question, title: " ", body: "Details"))) == nil,
+                   "a question must still have a title")
+        try expect((try? FirstPartyPublicationPolicy.validate(.init(kind: .answer, body: " "))) == nil,
+                   "an answer needs text or an attachment")
         try FirstPartyPublicationPolicy.validate(.init(kind: .moment, body: "", attachmentCount: 1))
         do {
             try FirstPartyPublicationPolicy.validate(.init(kind: .article, title: "", body: "Body"))

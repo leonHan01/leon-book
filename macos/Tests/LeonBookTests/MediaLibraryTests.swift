@@ -168,6 +168,7 @@ final class MediaLibraryTests {
         try mediaExpect(library.items.count == 1 && library.visibleItems.count == 1 && library.items[0].groupID == group.id,
                         "imports must immediately appear in the current sidebar group")
         let item = library.items[0]
+        try mediaExpect(library.lastAction?.contains(group.name) == true, "import feedback must name the selected group")
         try await library.saveIntroduction("可搜索的音乐介绍", for: item) { changes += 1 }
         try mediaExpect(library.items[0].groupID == group.id, "editing introductions must keep the selected group")
         library.search = "音乐介绍"

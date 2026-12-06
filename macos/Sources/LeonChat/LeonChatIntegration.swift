@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UserNotifications
 
@@ -157,18 +158,18 @@ private struct LeonChatHost: ViewModifier {
     @State private var id = UUID()
     @Environment(\.scenePhase) private var phase
     @Environment(\.controlActiveState) private var controlActiveState
-    @ObservedObject private var store = LeonChatSession.shared.store
-    @ObservedObject private var notifications = ChatNotifications.shared
 
     func body(content: Content) -> some View {
+        let store = LeonChatSession.shared.store
+        let notifications = ChatNotifications.shared
         content
             .onAppear(perform: update)
             .onChange(of: phase) { _ in update() }
             .onChange(of: controlActiveState) { _ in update() }
             .onChange(of: isVisible) { _ in update() }
-            .onChange(of: store.searchConnectionID) { _ in update() }
-            .onChange(of: store.selectedConversationId) { _ in update() }
-            .onChange(of: notifications.route) { _ in LeonChatSession.shared.openPendingNotification() }
+            .onReceive(store.connectionDidChange) { _ in update() }
+            .onReceive(store.$selectedConversationId.dropFirst().removeDuplicates()) { _ in update() }
+            .onReceive(notifications.$route.dropFirst()) { _ in LeonChatSession.shared.openPendingNotification() }
             .onDisappear { LeonChatSession.shared.remove(id) }
     }
 

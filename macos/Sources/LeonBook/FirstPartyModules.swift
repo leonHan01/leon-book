@@ -309,7 +309,14 @@ extension NativeAppModel {
             moduleID: KnowledgeGraphFirstPartyModule.id,
             name: "graph.requested"
         )
-        section = .graph
+        if section == .graph {
+            scheduleKnowledgeGraphReload()
+        } else {
+            section = .graph
+        }
+    }
+
+    func scheduleKnowledgeGraphReload() {
         knowledgeGraphTask?.cancel()
         knowledgeGraphTask = Task { [weak self] in
             do { try await self?.reloadKnowledgeGraph() }

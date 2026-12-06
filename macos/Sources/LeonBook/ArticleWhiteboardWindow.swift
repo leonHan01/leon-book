@@ -158,14 +158,21 @@ final class ArticleWhiteboardWindow: NSWindowController, WKScriptMessageHandler,
 
 /// Serves only the bundled editor assets; it never exposes workspace files.
 final class ArticleWhiteboardResources: NSObject, WKURLSchemeHandler {
+    private static let assetCache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+    private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         guard let url = task.request.url, url.host == "app",
               let root = Bundle.leonBookResources.url(forResource: "Whiteboard", withExtension: nil) else {
             task.didFailWithError(URLError(.fileDoesNotExist)); return
         }
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath()
         let file = root.appendingPathComponent(url.path).standardizedFileURL.resolvingSymlinksInPath()
-        guard file.path.hasPrefix(root.standardizedFileURL.resolvingSymlinksInPath().path + "/"),
-              let data = try? Data(contentsOf: file) else {
+        guard file.path.hasPrefix(resolvedRoot.path + "/") else {
             task.didFailWithError(URLError(.fileDoesNotExist)); return
         }
         let mime: String
@@ -176,6 +183,33 @@ final class ArticleWhiteboardResources: NSObject, WKURLSchemeHandler {
         case "woff2": mime = "font/woff2"
         default: mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         }
+        let cacheKey = file.path as NSString
+        if let cached = Self.assetCache.object(forKey: cacheKey) {
+            deliver(cached as Data, url: url, mime: mime, to: task)
+            return
+        }
+        let key = ObjectIdentifier(task)
+        tasks[key] = Task { @MainActor [weak self] in
+            defer { self?.tasks.removeValue(forKey: key) }
+            let loaded = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: file)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let data = loaded else {
+                task.didFailWithError(URLError(.fileDoesNotExist))
+                return
+            }
+            Self.assetCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
+            self?.deliver(data, url: url, mime: mime, to: task)
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        tasks.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    }
+
+    @MainActor
+    private func deliver(_ data: Data, url: URL, mime: String, to task: WKURLSchemeTask) {
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
             "Content-Type": mime, "Access-Control-Allow-Origin": "*", "Content-Length": String(data.count)
         ])!
@@ -183,6 +217,4 @@ final class ArticleWhiteboardResources: NSObject, WKURLSchemeHandler {
         task.didReceive(data)
         task.didFinish()
     }
-
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }

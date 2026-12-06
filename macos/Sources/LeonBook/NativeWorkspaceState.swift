@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // MARK: - View state
@@ -133,12 +134,17 @@ final class NativeTodoSessionStore: ObservableObject {
 
 @MainActor
 final class NativeMomentComposerState: ObservableObject {
-    @Published var draft = NativeMomentDraft()
+    @Published var draft = NativeMomentDraft() {
+        didSet { if saveMessage != nil, oldValue != draft { saveMessage = nil } }
+    }
     @Published var editingMomentID: String?
+    @Published var saveMessage: String?
+    let focusRequested = PassthroughSubject<Void, Never>()
 }
 
 enum NativeAncillaryDomain: Hashable {
     case dashboard
+    case articleDirectory
     case moments
     case questions
     case todos

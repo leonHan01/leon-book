@@ -44,13 +44,16 @@ struct MomentVirtualColumn<Content: View>: View {
     }
 
     private static func estimatedHeight(_ moment: NativeMoment, width: CGFloat) -> CGFloat {
-        let contentWidth = max(1, min(width, 860) - 36)
+        let contentWidth = max(1, width - 28)
         let imageCount = moment.imageAttachments.count
-        let imageHeight = MomentMediaSizing.imageHeight(count: imageCount, width: contentWidth) + (imageCount > 0 ? 15 : 0)
-        let videoHeight = MomentMediaSizing.videoHeight(count: moment.videoAttachments.count, width: contentWidth)
+        let imageHeight = MomentMediaSizing.imageHeight(count: imageCount, width: width)
+        let videoCount = moment.videoAttachments.count
+        let audioCount = moment.audioAttachments.count
+        let videoHeight = MomentMediaSizing.videoHeight(count: videoCount, width: contentWidth)
         let textLines = ceil(CGFloat(moment.text.count) / max(1, contentWidth / 14))
-        return 110 + textLines * 21 + imageHeight + videoHeight
-            + (moment.tags.isEmpty ? 0 : 42) + CGFloat(moment.audioAttachments.count) * 100
+        let hasBody = !moment.text.isEmpty || !moment.tags.isEmpty || audioCount > 0 || videoCount > 0
+        return 36 + (hasBody ? 28 : 0) + textLines * 21 + imageHeight + videoHeight
+            + (moment.tags.isEmpty ? 0 : 32) + CGFloat(audioCount) * 100
     }
 }
 
@@ -136,13 +139,21 @@ final class MomentColumnViewport: ObservableObject {
 }
 
 enum MomentMediaSizing {
+    static let imageGap: CGFloat = 3
+    static let singleImageRatio: CGFloat = 4.0 / 3.0
+    static let singleImageMaxHeight: CGFloat = 400
+
+    static func imageColumns(count: Int) -> Int {
+        count == 4 ? 2 : min(max(count, 1), 3)
+    }
+
     static func imageHeight(count: Int, width: CGFloat) -> CGFloat {
         guard count > 0 else { return 0 }
-        let columns = count == 1 ? 1 : count == 2 ? 2 : 3
-        let tile = min(count == 1 ? 320 : count == 2 ? 176 : 128,
-                       max(1, (width - CGFloat(columns - 1) * 6) / CGFloat(columns)))
+        if count == 1 { return min(width / singleImageRatio, singleImageMaxHeight) }
+        let columns = imageColumns(count: count)
+        let tile = max(1, (width - CGFloat(columns - 1) * imageGap) / CGFloat(columns))
         let rows = CGFloat((count + columns - 1) / columns)
-        return rows * tile * (count == 1 ? 0.75 : 1) + max(0, rows - 1) * 6
+        return rows * tile + (rows - 1) * imageGap
     }
 
     static func videoHeight(count: Int, width: CGFloat) -> CGFloat {

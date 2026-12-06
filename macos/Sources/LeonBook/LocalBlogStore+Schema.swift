@@ -1,7 +1,12 @@
 import Foundation
 
 extension LocalBlogStore {
+    private static let currentSchemaVersion = 2
+
     func createSchema(in database: SQLiteDatabase) throws {
+        if (try database.integer("PRAGMA user_version")) == Self.currentSchemaVersion {
+            return
+        }
         try database.execute("""
         CREATE TABLE IF NOT EXISTS metadata (
             key TEXT PRIMARY KEY NOT NULL,
@@ -253,6 +258,7 @@ extension LocalBlogStore {
         try ensureColumn("source_relative_path", in: "articles", database: database)
         try ensureColumn("source_content_hash", in: "articles", database: database)
         try ensureColumn("source_imported_at", in: "articles", database: database)
+        try ensureColumn("search_body", in: "articles", database: database)
         try ensureColumn("sync_id", in: "article_revisions", database: database)
         try ensureColumn(
             "target_identity",
@@ -283,10 +289,14 @@ extension LocalBlogStore {
         )
         try database.execute("""
         CREATE INDEX IF NOT EXISTS articles_trash_expiry_idx ON articles(delete_expires_at);
+        CREATE INDEX IF NOT EXISTS articles_source_hash_idx
+            ON articles(source_content_hash) WHERE deleted_at IS NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS articles_source_path_idx
             ON articles(source_relative_path) WHERE source_relative_path IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS article_revisions_sync_idx
             ON article_revisions(sync_id) WHERE sync_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS article_revisions_updated_idx
+            ON article_revisions(updated_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS article_link_references_identity_idx
             ON article_link_references(target_identity, source_slug);
         CREATE INDEX IF NOT EXISTS article_link_references_path_idx
@@ -320,6 +330,7 @@ extension LocalBlogStore {
         try createShortSearchSchema(in: database)
         try createQuestionSearchSchema(in: database)
         try createArticleMentionSchema(in: database)
+        try database.execute("PRAGMA user_version = \(Self.currentSchemaVersion)")
     }
 
     func createQuestionSearchSchema(in database: SQLiteDatabase) throws {
@@ -337,29 +348,34 @@ extension LocalBlogStore {
         DROP TRIGGER IF EXISTS question_search_delete;
 
         CREATE TRIGGER question_search_insert AFTER INSERT ON questions BEGIN
-            DELETE FROM question_search WHERE question_id = new.id;
-            INSERT INTO question_search(question_id, title, body, tags)
-            VALUES(new.id, new.title, new.body, new.tags_json);
+            DELETE FROM question_search WHERE rowid = new.rowid;
+            INSERT INTO question_search(rowid, question_id, title, body, tags)
+            VALUES(new.rowid, new.id, new.title, new.body, new.tags_json);
         END;
         CREATE TRIGGER question_search_update
         AFTER UPDATE OF id, title, body, tags_json ON questions BEGIN
-            DELETE FROM question_search WHERE question_id = old.id;
-            INSERT INTO question_search(question_id, title, body, tags)
-            VALUES(new.id, new.title, new.body, new.tags_json);
+            DELETE FROM question_search WHERE rowid = old.rowid;
+            INSERT INTO question_search(rowid, question_id, title, body, tags)
+            VALUES(new.rowid, new.id, new.title, new.body, new.tags_json);
         END;
         CREATE TRIGGER question_search_delete AFTER DELETE ON questions BEGIN
-            DELETE FROM question_search WHERE question_id = old.id;
+            DELETE FROM question_search WHERE rowid = old.rowid;
         END;
         """)
 
         let questionCount = try database.integer("SELECT COUNT(*) FROM questions") ?? 0
         let indexedCount = try database.integer("SELECT COUNT(*) FROM question_search") ?? 0
-        guard questionCount != indexedCount else { return }
+        let questionVersion = try database.text("SELECT value FROM metadata WHERE key = 'question_search_v2'")
+        guard questionVersion != "rowid-v2" || questionCount != indexedCount else { return }
         try database.transaction {
             try database.execute("DELETE FROM question_search")
             try database.execute("""
-            INSERT INTO question_search(question_id, title, body, tags)
-            SELECT id, title, body, tags_json FROM questions
+            INSERT INTO question_search(rowid, question_id, title, body, tags)
+            SELECT rowid, id, title, body, tags_json FROM questions
+            """)
+            try database.execute("""
+            INSERT OR REPLACE INTO metadata(key, value)
+            VALUES('question_search_v2', 'rowid-v2')
             """)
         }
     }
@@ -377,28 +393,34 @@ extension LocalBlogStore {
         DROP TRIGGER IF EXISTS content_short_search_articles_delete;
         DROP TRIGGER IF EXISTS content_short_search_moments_update;
         DROP TRIGGER IF EXISTS content_short_search_moments_delete;
+        DROP TRIGGER IF EXISTS content_short_search_questions_delete;
 
         CREATE TRIGGER content_short_search_articles_update
         AFTER UPDATE OF slug, deleted_at ON articles
         WHEN old.slug <> new.slug OR old.deleted_at IS NOT new.deleted_at BEGIN
             DELETE FROM content_short_search
-            WHERE document_type = 'article' AND document_id = old.slug;
+            WHERE rowid = old.rowid * 4;
         END;
         CREATE TRIGGER content_short_search_articles_delete
         AFTER DELETE ON articles BEGIN
             DELETE FROM content_short_search
-            WHERE document_type = 'article' AND document_id = old.slug;
+            WHERE rowid = old.rowid * 4;
         END;
         CREATE TRIGGER content_short_search_moments_update
         AFTER UPDATE OF id, deleted_at ON moments
         WHEN old.id <> new.id OR old.deleted_at IS NOT new.deleted_at BEGIN
             DELETE FROM content_short_search
-            WHERE document_type = 'moment' AND document_id = old.id;
+            WHERE rowid = old.rowid * 4 + 1;
         END;
         CREATE TRIGGER content_short_search_moments_delete
         AFTER DELETE ON moments BEGIN
             DELETE FROM content_short_search
-            WHERE document_type = 'moment' AND document_id = old.id;
+            WHERE rowid = old.rowid * 4 + 1;
+        END;
+        CREATE TRIGGER content_short_search_questions_delete
+        AFTER DELETE ON questions BEGIN
+            DELETE FROM content_short_search
+            WHERE rowid = old.rowid * 4 + 2;
         END;
         """)
     }
@@ -417,21 +439,23 @@ extension LocalBlogStore {
 
         CREATE TRIGGER article_mention_search_insert
         AFTER INSERT ON articles WHEN new.deleted_at IS NULL BEGIN
-            DELETE FROM article_mention_search WHERE source_slug = new.slug;
-            INSERT INTO article_mention_search(source_slug, body) VALUES(new.slug, new.body);
+            DELETE FROM article_mention_search WHERE rowid = new.rowid;
+            INSERT INTO article_mention_search(rowid, source_slug, body)
+            VALUES(new.rowid, new.slug, COALESCE(new.search_body, new.body));
         END;
         CREATE TRIGGER article_mention_search_update
-        AFTER UPDATE OF slug, body, deleted_at ON articles
+        AFTER UPDATE OF slug, body, search_body, deleted_at ON articles
         WHEN old.slug <> new.slug
           OR old.body <> new.body
+          OR old.search_body IS NOT new.search_body
           OR old.deleted_at IS NOT new.deleted_at BEGIN
-            DELETE FROM article_mention_search WHERE source_slug = old.slug;
-            INSERT INTO article_mention_search(source_slug, body)
-            SELECT new.slug, new.body WHERE new.deleted_at IS NULL;
+            DELETE FROM article_mention_search WHERE rowid = old.rowid;
+            INSERT INTO article_mention_search(rowid, source_slug, body)
+            SELECT new.rowid, new.slug, COALESCE(new.search_body, new.body) WHERE new.deleted_at IS NULL;
         END;
         CREATE TRIGGER article_mention_search_delete
         AFTER DELETE ON articles BEGIN
-            DELETE FROM article_mention_search WHERE source_slug = old.slug;
+            DELETE FROM article_mention_search WHERE rowid = old.rowid;
         END;
         """)
     }
@@ -480,12 +504,12 @@ extension LocalBlogStore {
         CREATE TRIGGER content_search_articles_insert
         AFTER INSERT ON articles WHEN new.deleted_at IS NULL BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'article' AND document_id = new.slug;
+            WHERE rowid = new.rowid * 4;
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             ) VALUES (
-                'article', new.slug, new.title,
+                new.rowid * 4, 'article', new.slug, new.title,
                 COALESCE(
                     json_extract(new.properties_json, '$.aliases.value'),
                     json_extract(new.properties_json, '$.alias.value'),
@@ -493,7 +517,7 @@ extension LocalBlogStore {
                     json_extract(new.properties_json, '$.alias'),
                     ''
                 ),
-                new.body, new.excerpt,
+                COALESCE(new.search_body, new.body), new.excerpt,
                 new.tags_json, new.category,
                 COALESCE((
                     SELECT group_concat(
@@ -510,15 +534,15 @@ extension LocalBlogStore {
             );
         END;
         CREATE TRIGGER content_search_articles_update
-        AFTER UPDATE OF slug, title, body, category, excerpt, tags_json, status, properties_json,
+        AFTER UPDATE OF slug, title, body, search_body, category, excerpt, tags_json, status, properties_json,
                         updated_at, published_at, deleted_at ON articles BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'article' AND document_id = old.slug;
+            WHERE rowid = old.rowid * 4;
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             )
-            SELECT 'article', new.slug, new.title,
+            SELECT new.rowid * 4, 'article', new.slug, new.title,
                    COALESCE(
                        json_extract(new.properties_json, '$.aliases.value'),
                        json_extract(new.properties_json, '$.alias.value'),
@@ -526,7 +550,7 @@ extension LocalBlogStore {
                        json_extract(new.properties_json, '$.alias'),
                        ''
                    ),
-                   new.body, new.excerpt,
+                   COALESCE(new.search_body, new.body), new.excerpt,
                    new.tags_json, new.category,
                    COALESCE((
                        SELECT group_concat(
@@ -545,18 +569,18 @@ extension LocalBlogStore {
         CREATE TRIGGER content_search_articles_delete
         AFTER DELETE ON articles BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'article' AND document_id = old.slug;
+            WHERE rowid = old.rowid * 4;
         END;
 
         CREATE TRIGGER content_search_moments_insert
         AFTER INSERT ON moments WHEN new.deleted_at IS NULL BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'moment' AND document_id = new.id;
+            WHERE rowid = new.rowid * 4 + 1;
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             ) VALUES (
-                'moment', new.id,
+                new.rowid * 4 + 1, 'moment', new.id,
                 CASE WHEN trim(new.text) = '' THEN '媒体微博'
                      ELSE substr(replace(replace(new.text, char(10), ' '), char(13), ' '), 1, 80) END,
                 '', new.text, '', COALESCE(new.tags_json, '[]'), '', '{}', '',
@@ -566,12 +590,12 @@ extension LocalBlogStore {
         CREATE TRIGGER content_search_moments_update
         AFTER UPDATE OF id, created_at, updated_at, text, tags_json, deleted_at ON moments BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'moment' AND document_id = old.id;
+            WHERE rowid = old.rowid * 4 + 1;
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             )
-            SELECT 'moment', new.id,
+            SELECT new.rowid * 4 + 1, 'moment', new.id,
                    CASE WHEN trim(new.text) = '' THEN '媒体微博'
                         ELSE substr(replace(replace(new.text, char(10), ' '), char(13), ' '), 1, 80) END,
                    '', new.text, '', COALESCE(new.tags_json, '[]'), '', '{}', '',
@@ -581,7 +605,7 @@ extension LocalBlogStore {
         CREATE TRIGGER content_search_moments_delete
         AFTER DELETE ON moments BEGIN
             DELETE FROM content_search
-            WHERE document_type = 'moment' AND document_id = old.id;
+            WHERE rowid = old.rowid * 4 + 1;
         END;
         """)
 
@@ -593,16 +617,28 @@ extension LocalBlogStore {
         let version = try database.text(
             "SELECT value FROM metadata WHERE key = 'content_search_v2'"
         )
-        guard version != "properties-v4" || activeCount != indexedCount else { return }
+        guard version != "properties-v5-rowid" || activeCount != indexedCount else { return }
 
+        var htmlBodiesToBackfill: [(rowid: Int, plain: String)] = []
+        try database.query("SELECT rowid, body FROM articles WHERE search_body IS NULL AND body LIKE '<article%'") { row in
+            if let rowid = row.integer(at: 0), let body = row.text(at: 1), RichArticleDocument.isHTML(body) {
+                htmlBodiesToBackfill.append((rowid, RichArticleDocument.plainText(body)))
+            }
+        }
         try database.transaction {
+            for item in htmlBodiesToBackfill {
+                try database.execute(
+                    "UPDATE articles SET search_body = ? WHERE rowid = ?",
+                    values: [.text(item.plain), .integer(item.rowid)]
+                )
+            }
             try database.execute("DELETE FROM content_search")
             try database.execute("""
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             )
-            SELECT 'article', slug, title,
+            SELECT rowid * 4, 'article', slug, title,
                    COALESCE(
                        json_extract(properties_json, '$.aliases.value'),
                        json_extract(properties_json, '$.alias.value'),
@@ -610,7 +646,7 @@ extension LocalBlogStore {
                        json_extract(properties_json, '$.alias'),
                        ''
                    ),
-                   body, excerpt, tags_json,
+                   COALESCE(search_body, body), excerpt, tags_json,
                    category,
                    COALESCE((
                        SELECT group_concat(
@@ -626,17 +662,17 @@ extension LocalBlogStore {
             FROM articles WHERE deleted_at IS NULL;
 
             INSERT INTO content_search(
-                document_type, document_id, title, aliases, body, excerpt, tags,
+                rowid, document_type, document_id, title, aliases, body, excerpt, tags,
                 category, properties, status, created_at, updated_at
             )
-            SELECT 'moment', id,
+            SELECT rowid * 4 + 1, 'moment', id,
                    CASE WHEN trim(text) = '' THEN '媒体微博'
                         ELSE substr(replace(replace(text, char(10), ' '), char(13), ' '), 1, 80) END,
                    '', text, '', COALESCE(tags_json, '[]'), '', '{}', '', created_at, updated_at
             FROM moments WHERE deleted_at IS NULL;
 
             INSERT OR REPLACE INTO metadata(key, value)
-            VALUES('content_search_v2', 'properties-v4');
+            VALUES('content_search_v2', 'properties-v5-rowid');
             """)
         }
     }

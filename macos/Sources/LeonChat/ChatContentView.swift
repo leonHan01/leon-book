@@ -41,7 +41,10 @@ struct ContentView: View {
                             Button { showNewGroup = true } label: { Image(systemName: "plus.bubble") }
                                 .buttonStyle(.borderless).disabled(!store.hasConnection).help("新建群聊")
                         }
-                        if store.conversations.isEmpty { Text("连接后显示会话").font(.caption).foregroundStyle(.secondary) }
+                        if store.conversations.isEmpty {
+                            Text(LocalizedStringKey(store.hasConnection ? "还没有会话" : "连接后显示会话"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         ForEach(store.sidebarConversations) { room in
                             Button { store.selectConversation(room.id) } label: {
                                 HStack(spacing: 8) {
@@ -94,6 +97,7 @@ struct ContentView: View {
                     }
                     VStack(alignment: .leading, spacing: 5) {
                         Text(store.title).font(.system(size: 19, weight: .semibold))
+                            .lineLimit(1).help(store.title)
                         HStack(spacing: 6) {
                             Circle().fill(store.connected ? .green : .orange).frame(width: 6, height: 6)
                             Text(store.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -198,8 +202,13 @@ struct ContentView: View {
                     if store.messages.isEmpty && store.currentPending.isEmpty && !store.loadingMessages {
                         VStack(spacing: 14) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 44, weight: .light)).foregroundStyle(accent)
-                            Text("从一句话开始").font(.title3.bold())
-                            Text("选择 Agent 开始私聊，\n或在群聊中 @指定 Agent。").font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            if store.hasConnection {
+                                Text("从一句话开始").font(.title3.bold())
+                                Text("选择 Agent 开始私聊，\n或在群聊中 @指定 Agent。").font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            } else {
+                                Text("连接后即可开始聊天").font(.title3.bold())
+                                Button("连接聊天服务…") { showSettings = true }.buttonStyle(.borderedProminent)
+                            }
                         }.frame(maxWidth: .infinity).padding(.vertical, 100)
                     }
                     ForEach(store.timelineItems) { item in

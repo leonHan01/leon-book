@@ -3,11 +3,26 @@ import AppKit
 import WebKit
 
 enum RichMarkdown {
+    private static let requiredExpression = try! NSRegularExpression(
+        pattern: #"(?m)```|~~~|!\[|<[/!A-Za-z]|\[\^|\[\[|\[![A-Za-z]+\]|==[^=\n]+==|\^[^\s^]+\^|(?:^|[^~])~[^~\s]+~(?:[^~]|$)|:[+\w-]+:|^\s*:\s+|[-+*]\s+\[[ xX]\]|\d+[.)]\s+\[[ xX]\]|\\(?:newcommand|renewcommand|def|tag|begin\{aligned)"#
+    )
+    private static let requiredCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     // Basic text and math keep the lightweight native renderer. Extended syntax
     // uses the same bundled renderer as Android, including HTML tables/collapse.
     static func isRequired(_ source: String) -> Bool {
-        source.range(of: #"(?m)```|~~~|!\[|<[/!A-Za-z]|\[\^|\[\[|\[![A-Za-z]+\]|==[^=\n]+==|\^[^\s^]+\^|(?:^|[^~])~[^~\s]+~(?:[^~]|$)|:[+\w-]+:|^\s*:\s+|[-+*]\s+\[[ xX]\]|\d+[.)]\s+\[[ xX]\]|\\(?:newcommand|renewcommand|def|tag|begin\{aligned)"#,
-                     options: .regularExpression) != nil
+        let key = source as NSString
+        if let cached = requiredCache.object(forKey: key) {
+            return cached.boolValue
+        }
+        let range = NSRange(location: 0, length: key.length)
+        let matched = requiredExpression.firstMatch(in: source, range: range) != nil
+        requiredCache.setObject(NSNumber(value: matched), forKey: key)
+        return matched
     }
 
     static var runtimeURL: URL? {
@@ -27,15 +42,15 @@ struct RichMarkdownMessageView: View {
     @State private var height: CGFloat = 48
 
     var body: some View {
-        NativeRichMarkdown(key: MarkdownRenderKey(row: rowID, source: source, mine: mine,
+        NativeRichMarkdown(key: MarkdownRenderKey(source: source, mine: mine,
                                                 dark: colorScheme == .dark, fontSize: fontSize),
+                           rowID: rowID,
                            onQuote: onQuote, onFavorite: onFavorite, onBranch: onBranch, height: $height)
             .frame(maxWidth: .infinity).frame(height: height)
     }
 }
 
 private struct MarkdownRenderKey: Hashable {
-    let row: UUID
     let source: String
     let mine: Bool
     let dark: Bool
@@ -83,12 +98,13 @@ private final class MarkdownWebPool {
         view.toolTip = nil
         view.removeFromSuperview()
         idle.append(view)
-        if idle.count > 4 { idle.removeFirst() }
+        if idle.count > 8 { idle.removeFirst() }
     }
 }
 
 private struct NativeRichMarkdown: NSViewRepresentable {
     let key: MarkdownRenderKey
+    let rowID: UUID
     var onQuote: (() -> Void)?
     var onFavorite: (() -> Void)?
     var onBranch: (() -> Void)?
@@ -158,7 +174,7 @@ private struct NativeRichMarkdown: NSViewRepresentable {
             view.onQuote = parent.onQuote
             view.onFavorite = parent.onFavorite
             view.onBranch = parent.onBranch
-            view.show(key)
+            view.show(key, row: parent.rowID)
         }
 
         func releaseWebView() {
@@ -337,9 +353,16 @@ private final class MarkdownWebView: WKWebView, WKNavigationDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
-    func show(_ key: MarkdownRenderKey) {
+    private var lastRowID: UUID?
+
+    func show(_ key: MarkdownRenderKey, row: UUID? = nil) {
         if key != renderKey {
-            resetContent = renderKey?.row != key.row
+            if let row {
+                resetContent = lastRowID != nil && lastRowID != row
+                lastRowID = row
+            } else {
+                resetContent = false
+            }
             renderKey = key
             measuredHeight = nil
             token = UUID()

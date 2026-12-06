@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import { isIP } from 'node:net';
@@ -26,6 +26,131 @@ export async function libraryGeneration(root) {
   }
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) throw new Error('Invalid restore generation');
   return value;
+}
+
+export function createAutomationClient(executable, root, userID) {
+  const maxLineBytes = 10 * 1024 * 1024;
+  let child = null;
+  let queue = Promise.resolve();
+  let pending = null;
+  let chunks = [];
+  let bufferedBytes = 0;
+  let nextID = 0;
+  let closed = false;
+
+  const reset = error => {
+    const active = pending;
+    pending = null;
+    chunks = [];
+    bufferedBytes = 0;
+    const proc = child;
+    child = null;
+    if (proc) {
+      proc.removeAllListeners();
+      proc.stdout?.removeAllListeners();
+      proc.stdin?.removeAllListeners();
+      if (!proc.killed) proc.kill();
+    }
+    if (active) {
+      clearTimeout(active.timer);
+      if (error) active.reject(error);
+    }
+  };
+
+  const handleLine = lineBuffer => {
+    const active = pending;
+    if (!active) return;
+    pending = null;
+    clearTimeout(active.timer);
+    try {
+      const response = JSON.parse(lineBuffer.toString('utf8'));
+      if (response.apiVersion !== 1 || (!response.error && !Object.hasOwn(response, 'result'))) throw new Error();
+      active.resolve(response);
+    } catch {
+      reset();
+      active.reject(new Error('Mac API 返回无效数据。'));
+    }
+  };
+
+  const ensureChild = () => {
+    if (child && !child.killed && child.exitCode === null) return child;
+    const args = ['--stdio', '--root', root];
+    if (userID) args.push('--user', userID);
+    const proc = spawn(executable, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+    proc.stdin.on('error', () => {});
+    proc.stdout.on('data', chunk => {
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf(10, start);
+        if (newline === -1) {
+          const slice = start === 0 ? chunk : chunk.subarray(start);
+          bufferedBytes += slice.length;
+          if (bufferedBytes > maxLineBytes) {
+            const active = pending;
+            pending = null;
+            reset();
+            if (active) {
+              clearTimeout(active.timer);
+              active.resolve({ error: { code: 'response_too_large' } });
+            }
+            return;
+          }
+          chunks.push(slice);
+          return;
+        }
+        const tail = chunk.subarray(start, newline);
+        bufferedBytes += tail.length;
+        if (bufferedBytes > maxLineBytes) {
+          const active = pending;
+          pending = null;
+          reset();
+          if (active) {
+            clearTimeout(active.timer);
+            active.resolve({ error: { code: 'response_too_large' } });
+          }
+          return;
+        }
+        chunks.push(tail);
+        const line = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+        chunks = [];
+        bufferedBytes = 0;
+        handleLine(line);
+        start = newline + 1;
+      }
+    });
+    proc.on('error', () => reset(new Error('Mac API 无法响应。')));
+    proc.on('exit', () => reset(new Error('Mac API 无法响应。')));
+    child = proc;
+    return proc;
+  };
+
+  const call = (method, params = {}) => {
+    const task = queue.then(() => new Promise((resolve, reject) => {
+      if (closed) { reject(new Error('Mac API 无法响应。')); return; }
+      const proc = ensureChild();
+      const timer = setTimeout(() => {
+        reset(new Error('Mac API 无法响应。'));
+      }, 45_000);
+      pending = { resolve, reject, timer };
+      const payload = JSON.stringify({ id: String(++nextID), method, params }) + '\n';
+      proc.stdin.write(payload, 'utf8', error => {
+        if (error) reset(new Error('Mac API 无法响应。'));
+      });
+    }));
+    queue = task.catch(() => {});
+    return task;
+  };
+
+  const close = () => {
+    closed = true;
+    const proc = child;
+    if (proc && !proc.killed) {
+      try { proc.stdin.end(); } catch {}
+    }
+    reset(new Error('Mac API 无法响应。'));
+  };
+
+  return { call, close };
 }
 
 export function automate(executable, root, userID, method, params = {}) {
@@ -83,12 +208,19 @@ async function main() {
     throw new Error('请使用已有的 LeonBook 数据根目录。');
   }
   const executable = resolve(values.cli ?? cliDefault);
-  const workspace = await automate(executable, root, values.user, 'workspace.info');
-  const capabilities = await automate(executable, root, values.user, 'capabilities');
+  const bootstrapClient = createAutomationClient(executable, root, values.user);
+  let workspace, capabilities;
+  try {
+    workspace = await bootstrapClient.call('workspace.info');
+    capabilities = await bootstrapClient.call('capabilities');
+  } finally {
+    bootstrapClient.close();
+  }
   const supportsContentPrivacy = capabilities.result?.operations?.some(operation => operation.method === 'mobile.read') === true;
   const userID = workspace.result?.user?.id;
   if (!userID) throw new Error(workspace.error?.message ?? '无法读取 LeonBook 用户工作区。');
   const workspaceID = createHash('sha256').update(JSON.stringify([root, userID])).digest('hex');
+  const automationClient = createAutomationClient(executable, root, userID);
 
   const journalDir = values['state-dir'] ? resolve(values['state-dir'])
     : join(homedir(), 'Library', 'Application Support', 'LeonBook', 'MobileSync');
@@ -101,7 +233,7 @@ async function main() {
     allowLegacyToken: !values['control-stdio'],
     databasePath: join(journalDir, 'operations.sqlite'),
     getGeneration: () => libraryGeneration(root),
-    automation: (method, params) => automate(executable, root, userID, method, params),
+    automation: (method, params) => automationClient.call(method, params),
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -111,6 +243,7 @@ async function main() {
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    automationClient.close();
     server.close();
     server.closeIdleConnections();
   };

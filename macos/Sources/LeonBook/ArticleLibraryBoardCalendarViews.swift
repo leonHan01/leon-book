@@ -1,4 +1,24 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct NativeArticleCardDrag: Codable, Transferable {
+    let origin: NativeArticleLibraryLocation
+    let slug: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "com.leonbook.article-card", conformingTo: .data))
+            .visibility(.ownProcess)
+        ProxyRepresentation(exporting: \.slug)
+    }
+
+    @MainActor
+    static func articles(for drops: [Self], in candidates: [NativeArticleSummary], model: NativeAppModel) -> [NativeArticleSummary] {
+        guard !drops.isEmpty, drops.allSatisfy({ model.acceptsArticleDrop(from: $0.origin) }) else { return [] }
+        let slugs = Set(drops.map(\.slug))
+        let articles = candidates.filter { slugs.contains($0.slug) }
+        return articles.count == slugs.count ? articles : []
+    }
+}
 
 struct ArticleLibraryBoardView: View {
     @ObservedObject var model: NativeAppModel
@@ -102,32 +122,30 @@ private struct BoardLaneColumn: View {
                 .help(NativeLocalization.text("在“\(lane.label)”中新建页面"))
             }
 
-            LazyVStack(spacing: 10) {
-                ForEach(lane.articles) { article in
-                    BoardArticleCard(model: model, article: article)
-                        .draggable(article.slug)
-                }
-                if lane.articles.isEmpty {
-                    Text("拖动页面到这里")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, minHeight: 72)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(lane.articles) { article in
+                        BoardArticleCard(model: model, article: article)
+                            .draggable(NativeArticleCardDrag(origin: model.articleLibraryLocation, slug: article.slug))
+                    }
+                    if lane.articles.isEmpty {
+                        Text("拖动页面到这里")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, minHeight: 72)
+                    }
                 }
             }
-            Spacer(minLength: 0)
         }
         .padding(12)
         .frame(width: 272, alignment: .topLeading)
-        .frame(minHeight: 320, alignment: .topLeading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
-        .dropDestination(for: String.self) { slugs, _ in handleDrop(slugs) }
-    }
-
-    private func handleDrop(_ slugs: [String]) -> Bool {
-        let droppedSlugs = Set(slugs)
-        let droppedArticles = allArticles.filter { droppedSlugs.contains($0.slug) }
-        model.moveArticles(droppedArticles, toGroup: lane.label, field: groupBy)
-        return !droppedArticles.isEmpty
+        .dropDestination(for: NativeArticleCardDrag.self) { cards, _ in
+            let articles = NativeArticleCardDrag.articles(for: cards, in: allArticles, model: model)
+            guard !articles.isEmpty else { return false }
+            return model.moveArticles(articles, toGroup: lane.label, field: groupBy) != nil
+        }
     }
 }
 
@@ -180,6 +198,7 @@ struct ArticleLibraryCalendarView: View {
         from: Calendar.current.dateComponents([.year, .month], from: Date())
     ) ?? Date()
     @State private var projection = NativeArticleCalendarProjection()
+    @State private var expandedDay: Date?
 
     private var calendar: Calendar {
         var value = environmentCalendar
@@ -225,12 +244,16 @@ struct ArticleLibraryCalendarView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Button { shiftMonth(-1) } label: { NativeIcon.image("chevron.left") }
+                        .accessibilityLabel("上个月")
+                        .help("上个月")
                     Button("今天") {
                         displayedMonth = calendar.date(
                             from: calendar.dateComponents([.year, .month], from: Date())
                         ) ?? Date()
                     }
                     Button { shiftMonth(1) } label: { NativeIcon.image("chevron.right") }
+                        .accessibilityLabel("下个月")
+                        .help("下个月")
                     Text(monthTitle).font(.title3.weight(.semibold))
                     Spacer()
                     Menu {
@@ -277,19 +300,15 @@ struct ArticleLibraryCalendarView: View {
                                     Button(article.title) { model.selectSlug(article.slug) }
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
-                                        .draggable(article.slug)
+                                        .draggable(NativeArticleCardDrag(origin: model.articleLibraryLocation, slug: article.slug))
                                 }
                             }
                         }
                     }
                     .padding(8)
                     .background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9))
-                    .dropDestination(for: String.self) { slugs, _ in
-                        guard let datePropertyKey else { return false }
-                        let droppedSlugs = Set(slugs)
-                        let dropped = articles.filter { droppedSlugs.contains($0.slug) }
-                        model.updateArticleProperties(articles: dropped, key: datePropertyKey, kind: .date, text: "")
-                        return !dropped.isEmpty
+                    .dropDestination(for: NativeArticleCardDrag.self) { cards, _ in
+                        updateDate(of: cards, to: "")
                     }
                     .help("把日历卡片拖到这里可清除日期")
                 }
@@ -322,20 +341,30 @@ struct ArticleLibraryCalendarView: View {
                                 .help("在这一天新建页面")
                             }
                             ForEach(day.articles.prefix(4)) { article in
-                                Button(article.title) { model.selectSlug(article.slug) }
-                                    .buttonStyle(.plain)
-                                    .font(.caption)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 3)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
-                                    .draggable(article.slug)
+                                calendarArticle(article)
                             }
                             if day.articles.count > 4 {
-                                Text(NativeLocalization.text("另有 \(day.articles.count - 4) 篇"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                Button(NativeLocalization.text("另有 \(day.articles.count - 4) 篇")) {
+                                    expandedDay = day.date
+                                }
+                                .font(.caption)
+                                .buttonStyle(.link)
+                                .popover(isPresented: Binding(
+                                    get: { expandedDay == day.date },
+                                    set: { if !$0 && expandedDay == day.date { expandedDay = nil } }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text(day.date.formatted(.dateTime.year().month().day().locale(locale)))
+                                            .font(.headline)
+                                        ScrollView {
+                                            LazyVStack(spacing: 5) {
+                                                ForEach(day.articles) { article in calendarArticle(article) }
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .frame(width: 290, height: min(340, CGFloat(day.articles.count) * 30 + 54))
+                                }
                             }
                             Spacer(minLength: 0)
                         }
@@ -346,13 +375,8 @@ struct ArticleLibraryCalendarView: View {
                             in: RoundedRectangle(cornerRadius: 9)
                         )
                         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Color.secondary.opacity(0.12)) }
-                        .dropDestination(for: String.self) { slugs, _ in
-                            guard let datePropertyKey else { return false }
-                            let value = dateString(for: day.date)
-                            let droppedSlugs = Set(slugs)
-                            let dropped = articles.filter { droppedSlugs.contains($0.slug) }
-                            model.updateArticleProperties(articles: dropped, key: datePropertyKey, kind: .date, text: value)
-                            return !dropped.isEmpty
+                        .dropDestination(for: NativeArticleCardDrag.self) { cards, _ in
+                            updateDate(of: cards, to: dateString(for: day.date))
                         }
                     }
                 }
@@ -371,6 +395,32 @@ struct ArticleLibraryCalendarView: View {
             guard !Task.isCancelled else { return }
             projection = updated
         }
+    }
+
+    private func updateDate(of cards: [NativeArticleCardDrag], to value: String) -> Bool {
+        guard let datePropertyKey else { return false }
+        let dropped = NativeArticleCardDrag.articles(for: cards, in: articles, model: model)
+        guard !dropped.isEmpty else { return false }
+        return model.updateArticleProperties(articles: dropped, key: datePropertyKey, kind: .date, text: value) != nil
+    }
+
+    private func calendarArticle(_ article: NativeArticleSummary) -> some View {
+        Button {
+            expandedDay = nil
+            model.selectSlug(article.slug)
+        } label: {
+            Text(article.title)
+                .font(.caption)
+                .lineLimit(1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
+        .help(article.title)
+        .draggable(NativeArticleCardDrag(origin: model.articleLibraryLocation, slug: article.slug))
     }
 
     private func setDateProperty(_ key: String?) {

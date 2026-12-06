@@ -56,7 +56,17 @@ public struct ContentView: View {
             if let error = model.errorMessage {
                 HStack(spacing: 10) {
                     NativeIcon.image("exclamationmark.triangle.fill")
-                    Text(error).lineLimit(2)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                        .help(error)
+                        .contextMenu {
+                            Button("复制错误信息") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(error, forType: .string)
+                            }
+                        }
                     Spacer()
                     if model.needsWorkDirectorySelection {
                         Button("选择工作目录") { model.chooseWorkDirectory() }
@@ -392,6 +402,7 @@ private struct NativeNavigationDetail: View {
                 pageView(for: retained)
                     .opacity(isActive ? 1 : 0)
                     .allowsHitTesting(isActive)
+                    .disabled(!isActive)
                     .accessibilityHidden(!isActive)
             }
             if !section.retainsViewWhenInactive {
@@ -513,6 +524,7 @@ struct ActivityHeatmapView: View {
     @State private var heatmapWidth: CGFloat = 0
     @State private var cachedWeeks: [[HeatmapDay]] = []
     @State private var cachedTotal = 0
+    @State private var hoveredDay: HeatmapDay?
 
     private let minimumCellSize: CGFloat = 12
     private let cellSpacing: CGFloat = 3
@@ -570,23 +582,56 @@ struct ActivityHeatmapView: View {
                     .foregroundStyle(.secondary)
             }
 
+            let strideStep = size + cellSpacing
+            let canvasWidth = heatmapWeeks.isEmpty ? 0 : CGFloat(heatmapWeeks.count) * strideStep - cellSpacing
+            let canvasHeight = CGFloat(7) * strideStep - cellSpacing
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 8) {
                     weekdayLabels(cellSize: size)
-                    HStack(alignment: .top, spacing: cellSpacing) {
-                        ForEach(Array(heatmapWeeks.enumerated()), id: \.offset) { _, week in
-                            VStack(spacing: cellSpacing) {
-                                ForEach(week) { day in
-                                    RoundedRectangle(cornerRadius: 2)
-                                        .fill(color(for: day.count))
-                                        .frame(width: size, height: size)
-                                        .opacity(day.tracked ? 1 : 0)
-                                        .help(day.tracked ? Text(NativeLocalization.text("\(day.date)：\(day.count) 次创作活动")) : Text(""))
-                                        .accessibilityLabel(day.tracked ? Text(NativeLocalization.text("\(day.date)，\(day.count) 次创作活动")) : Text(""))
-                                }
+                    Canvas { context, _ in
+                        for (weekIndex, week) in heatmapWeeks.enumerated() {
+                            let x = CGFloat(weekIndex) * strideStep
+                            for (dayIndex, day) in week.enumerated() where day.tracked {
+                                let rect = CGRect(
+                                    x: x,
+                                    y: CGFloat(dayIndex) * strideStep,
+                                    width: size,
+                                    height: size
+                                )
+                                context.fill(
+                                    Path(roundedRect: rect, cornerRadius: 2),
+                                    with: .color(color(for: day.count))
+                                )
                             }
                         }
                     }
+                    .frame(width: max(0, canvasWidth), height: max(0, canvasHeight))
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case let .active(location):
+                            let weekIndex = Int(floor(location.x / strideStep))
+                            let dayIndex = Int(floor(location.y / strideStep))
+                            let inCellX = location.x - CGFloat(weekIndex) * strideStep
+                            let inCellY = location.y - CGFloat(dayIndex) * strideStep
+                            if weekIndex >= 0, weekIndex < heatmapWeeks.count,
+                               dayIndex >= 0, dayIndex < heatmapWeeks[weekIndex].count,
+                               inCellX >= 0, inCellX <= size, inCellY >= 0, inCellY <= size,
+                               heatmapWeeks[weekIndex][dayIndex].tracked {
+                                let next = heatmapWeeks[weekIndex][dayIndex]
+                                if hoveredDay != next { hoveredDay = next }
+                            } else if hoveredDay != nil {
+                                hoveredDay = nil
+                            }
+                        case .ended:
+                            if hoveredDay != nil { hoveredDay = nil }
+                        }
+                    }
+                    .help(hoveredDay.map { Text(NativeLocalization.text("\($0.date)：\($0.count) 次创作活动")) } ?? Text(""))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(hoveredDay.map {
+                        Text(NativeLocalization.text("\($0.date)，\($0.count) 次创作活动"))
+                    } ?? Text(NativeLocalization.text("过去一年 \(total) 次活动")))
                 }
                 .padding(.vertical, 2)
             }
@@ -656,7 +701,7 @@ struct ActivityHeatmapView: View {
     }
 }
 
-private struct HeatmapDay: Identifiable {
+private struct HeatmapDay: Identifiable, Equatable {
     let date: String
     let count: Int
     let tracked: Bool

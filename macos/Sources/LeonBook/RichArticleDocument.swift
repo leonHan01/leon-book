@@ -117,21 +117,28 @@ enum RichArticleDocument {
         return opening + blocks.joined() + "</article>"
     }
 
+    private static let imgSrcExpression = try! NSRegularExpression(pattern: #"(?i)<img\b[^>]*\bsrc="([^"]+)""#)
+    private static let audioSrcExpression = try! NSRegularExpression(pattern: #"(?i)<audio\b[^>]*\bsrc="([^"]+)""#)
+    private static let videoSrcExpression = try! NSRegularExpression(pattern: #"(?i)<video\b[^>]*\bsrc="([^"]+)""#)
+    private static let linkHrefExpression = try! NSRegularExpression(pattern: #"(?i)<a\b[^>]*href="([^"]+)""#)
+    private static let markdownImageExpression = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)\)"#)
+    private static let markdownWikiExpression = try! NSRegularExpression(pattern: #"!?\[\[([^\[\]]+)\]\]"#)
+    private static let headingExpression = try! NSRegularExpression(pattern: #"(?is)<h([1-4])\b[^>]*>(.*?)</h\1>"#)
+
     static func imageURLs(in body: String) -> [String] {
-        mediaURLs(in: body, tag: "img")
+        mediaURLs(in: body, expression: imgSrcExpression)
     }
 
     static func audioURLs(in body: String) -> [String] {
-        mediaURLs(in: body, tag: "audio")
+        mediaURLs(in: body, expression: audioSrcExpression)
     }
 
     static func videoURLs(in body: String) -> [String] {
-        mediaURLs(in: body, tag: "video")
+        mediaURLs(in: body, expression: videoSrcExpression)
     }
 
-    private static func mediaURLs(in body: String, tag: String) -> [String] {
-        let expression = try! NSRegularExpression(pattern: "(?i)<\(tag)\\b[^>]*\\bsrc=\"([^\"]+)\"")
-        return expression.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap { match in
+    private static func mediaURLs(in body: String, expression: NSRegularExpression) -> [String] {
+        expression.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap { match in
             Range(match.range(at: 1), in: body).map { String(body[$0]).replacingOccurrences(of: "&amp;", with: "&") }
         }
     }
@@ -144,8 +151,7 @@ enum RichArticleDocument {
     }
 
     static func linkReferences(in body: String) -> [String] {
-        let expression = try! NSRegularExpression(pattern: #"(?i)<a\b[^>]*href="([^"]+)""#)
-        return expression.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap { match in
+        linkHrefExpression.matches(in: body, range: NSRange(body.startIndex..., in: body)).compactMap { match in
             guard let range = Range(match.range(at: 1), in: body),
                   let url = URLComponents(string: String(body[range]).replacingOccurrences(of: "&amp;", with: "&")),
                   url.scheme == "leonbook" else { return nil }
@@ -154,16 +160,14 @@ enum RichArticleDocument {
     }
 
     private static func inlineHTML(_ text: String) -> String {
-        let image = try! NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)\)"#)
-        if let match = image.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        if let match = markdownImageExpression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
            let range = Range(match.range, in: text), let alt = Range(match.range(at: 1), in: text),
            let url = Range(match.range(at: 2), in: text) {
             return inlineHTML(String(text[..<range.lowerBound]))
                 + "<img src=\"\(escape(String(text[url])))\" alt=\"\(escape(String(text[alt])))\">"
                 + inlineHTML(String(text[range.upperBound...]))
         }
-        let wiki = try! NSRegularExpression(pattern: #"!?\[\[([^\[\]]+)\]\]"#)
-        if let match = wiki.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        if let match = markdownWikiExpression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
            let range = Range(match.range, in: text), let reference = Range(match.range(at: 1), in: text) {
             let parts = text[reference].components(separatedBy: "|")
             let target = parts[0]
@@ -192,8 +196,7 @@ enum RichArticleDocument {
 
     static func outline(in body: String) -> [MarkdownOutlineItem] {
         guard isHTML(body) else { return MarkdownOutline.items(in: body) }
-        let expression = try! NSRegularExpression(pattern: #"(?is)<h([1-4])\b[^>]*>(.*?)</h\1>"#)
-        return expression.matches(in: body, range: NSRange(body.startIndex..., in: body)).enumerated().compactMap { index, match in
+        return headingExpression.matches(in: body, range: NSRange(body.startIndex..., in: body)).enumerated().compactMap { index, match in
             guard let levelRange = Range(match.range(at: 1), in: body),
                   let textRange = Range(match.range(at: 2), in: body) else { return nil }
             return MarkdownOutlineItem(

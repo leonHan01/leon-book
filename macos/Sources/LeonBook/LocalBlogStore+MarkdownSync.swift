@@ -60,8 +60,20 @@ extension LocalBlogStore {
     }
 
     func reloadMarkdownWorkspaceSource() throws {
-        guard FileManager.default.fileExists(atPath: markdownWorkspaceSourceURL.path) else {
+        let path = markdownWorkspaceSourceURL.path
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        guard let attributes else {
+            if let stamp = markdownWorkspaceSourceStamp, !stamp.exists {
+                return
+            }
             markdownWorkspaceSource = .managed
+            markdownWorkspaceSourceStamp = (exists: false, size: 0, modifiedAt: 0)
+            return
+        }
+        let fileSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+        let modifiedAt = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        if let stamp = markdownWorkspaceSourceStamp,
+           stamp.exists, stamp.size == fileSize, stamp.modifiedAt == modifiedAt {
             return
         }
         do {
@@ -73,7 +85,9 @@ extension LocalBlogStore {
                 throw NativeStoreError.fileSystem(NativeLocalization.text("Markdown 工作区配置无效"))
             }
             markdownWorkspaceSource = source
+            markdownWorkspaceSourceStamp = (exists: true, size: fileSize, modifiedAt: modifiedAt)
         } catch {
+            markdownWorkspaceSourceStamp = nil
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法读取 Markdown 工作区配置：\(error.localizedDescription)"))
         }
     }
@@ -84,6 +98,7 @@ extension LocalBlogStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(markdownWorkspaceSource)
                 .write(to: markdownWorkspaceSourceURL, options: .atomic)
+            markdownWorkspaceSourceStamp = nil
         } catch {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法保存 Markdown 工作区配置：\(error.localizedDescription)"))
         }
@@ -446,8 +461,8 @@ extension LocalBlogStore {
         )
         for directory in changedDirectories {
             try append(
-                where: "instr(source_relative_path, ?) = 1",
-                values: [.text(directory + "/")]
+                where: "source_relative_path >= ? AND source_relative_path < ?",
+                values: [.text(directory + "/"), .text(directory + "0")]
             )
         }
         return Array(articlesBySlug.values)

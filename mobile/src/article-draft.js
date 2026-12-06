@@ -23,6 +23,7 @@ export function autosaveArticleDraft(snapshot, persist, status, restored) {
   }
 
   return {
+    hasUnsavedChanges() { return revision > savedRevision; },
     changed() {
       revision++;
       status('正在保存草稿…');

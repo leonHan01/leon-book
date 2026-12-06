@@ -13,34 +13,45 @@ extension NativeAppModel {
     }
 
     private func reloadIndexedState() async throws {
+        let generation = workspaceGeneration
+        let navigationRequest = articleNavigationGeneration
         try await reloadArticleLibraryState()
-        try await reloadWorkspaceAncillaryState(generation: workspaceGeneration)
-        if !isEditorDirty,
+        guard generation == workspaceGeneration else { return }
+        try await reloadWorkspaceAncillaryState(generation: generation)
+        if generation == workspaceGeneration, navigationRequest == articleNavigationGeneration, !isEditorDirty,
            let selectedSlug,
            let selected = articleSummary(for: selectedSlug) {
             try await displayArticle(
                 selected,
                 disposition: .refreshActiveTab,
-                recordsPageView: false
+                recordsPageView: false,
+                showsReader: false
             )
         }
     }
 
     func reloadArticleLibraryState() async throws {
         let generation = workspaceGeneration
+        try await reloadArticleLibraryMetadata()
+        guard !Task.isCancelled, generation == workspaceGeneration else { return }
+        async let resources: Void = reloadWorkspaceResources()
+        async let graph: Void = reloadKnowledgeGraph()
+        _ = try await (resources, graph)
+    }
+
+    private func reloadArticleLibraryMetadata() async throws {
+        let generation = workspaceGeneration
         let activeStore = store
         let summaries = try await activeStore.listArticles()
         guard !Task.isCancelled, generation == workspaceGeneration, store === activeStore else { return }
+        async let bookmarkLoad = activeStore.listBookmarks()
         await replaceArticleSummaries(summaries)
-        let resources = try await activeStore.listWorkspaceResources()
-        let loadedBookmarks = try await activeStore.listBookmarks()
+        let loadedBookmarks = try await bookmarkLoad
         guard !Task.isCancelled, generation == workspaceGeneration, store === activeStore else { return }
-        workspaceResources = resources
         bookmarks = loadedBookmarks
         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateArticleListSearch(searchText, debounce: false)
         }
-        try await reloadKnowledgeGraph()
     }
 
     func reloadAfterArticleLibraryMutation(
@@ -49,6 +60,7 @@ extension NativeAppModel {
         refreshesSelectedArticle: Bool = false
     ) async throws {
         let generation = workspaceGeneration
+        let navigationRequest = articleNavigationGeneration
         try await reloadArticleLibraryState()
         guard !Task.isCancelled, generation == workspaceGeneration else { return }
         if refreshesTrash {
@@ -63,19 +75,16 @@ extension NativeAppModel {
             activity = loadedActivity
             loadedAncillaryDomains.insert(.activity)
         }
-        if refreshesSelectedArticle,
+        if refreshesSelectedArticle, navigationRequest == articleNavigationGeneration,
            !isEditorDirty,
            let selectedSlug,
            let selected = articleSummary(for: selectedSlug) {
-            let previousSection = section
             try await displayArticle(
                 selected,
                 disposition: .refreshActiveTab,
-                recordsPageView: false
+                recordsPageView: false,
+                showsReader: false
             )
-            if previousSection != .reader {
-                section = previousSection
-            }
         }
     }
 
@@ -101,30 +110,38 @@ extension NativeAppModel {
         guard !Task.isCancelled, generation == workspaceGeneration else { return }
         trashItems = loadedTrash
         activity = loadedActivity
-        loadedAncillaryDomains.formUnion([.dashboard, .questions, .todos, .trash, .activity])
+        loadedAncillaryDomains.formUnion([.questions, .todos, .trash, .activity])
     }
 
-    /// On workspace startup/switch, load only what the active screen needs
-    /// (Dashboard + Activity + lightweight moment count + todos if shown on Dashboard),
-    /// and defer Moments/Q&A/Todos/Trash until the user navigates to those tabs.
+    /// Load the dashboard layout before its widgets and the initial source verification.
     private func scheduleWorkspaceAncillaryReload(generation: Int) {
         workspaceAncillaryLoadTask?.cancel()
         workspaceAncillaryLoadTask = Task { [weak self] in
             guard let self, generation == self.workspaceGeneration else { return }
+            defer {
+                if !Task.isCancelled, generation == self.workspaceGeneration {
+                    self.workspaceAncillaryLoadTask = nil
+                    self.ensureAncillaryDataLoaded(for: self.section)
+                    self.enqueueMarkdownSourceChanges(
+                        NativeMarkdownSourceChangeSet(requiresFullScan: true),
+                        generation: generation
+                    )
+                }
+            }
+            await self.reloadDashboard()
+            guard !Task.isCancelled, generation == self.workspaceGeneration else { return }
             do {
                 let activeStore = self.store
                 let activityStart = self.activityWindowStart()
-                async let dashboardLoad: Void = self.reloadDashboard()
                 async let activityLoad = activeStore.listActivity(since: activityStart)
                 async let momentCountLoad = activeStore.countMoments(matching: NativeMomentFilter())
-                let (_, loadedActivity, momentCount) = try await (dashboardLoad, activityLoad, momentCountLoad)
+                let (loadedActivity, momentCount) = try await (activityLoad, momentCountLoad)
                 guard !Task.isCancelled, generation == self.workspaceGeneration else { return }
                 self.activity = loadedActivity
                 if !self.loadedAncillaryDomains.contains(.moments) {
                     self.totalMomentCount = momentCount
                 }
-                self.loadedAncillaryDomains.formUnion([.dashboard, .activity])
-                self.ensureAncillaryDataLoaded(for: self.section)
+                self.loadedAncillaryDomains.insert(.activity)
             } catch is CancellationError {
                 return
             } catch {
@@ -139,9 +156,15 @@ extension NativeAppModel {
         let generation = workspaceGeneration
         switch section {
         case .dashboard:
-            ensureAncillaryDomainLoaded(.dashboard, generation: generation)
-            ensureAncillaryDomainLoaded(.activity, generation: generation)
+            ensureDashboardLoaded()
+            if workspaceAncillaryLoadTask == nil {
+                ensureAncillaryDomainLoaded(.activity, generation: generation)
+            }
             ensureDashboardTodosLoaded()
+        case .articles, .reader, .editor:
+            ensureAncillaryDomainLoaded(.articleDirectory, generation: generation)
+        case .graph:
+            scheduleKnowledgeGraphReload()
         case .moments:
             ensureAncillaryDomainLoaded(.moments, generation: generation)
         case .qAndA:
@@ -152,9 +175,15 @@ extension NativeAppModel {
             }
         case .trash:
             ensureAncillaryDomainLoaded(.trash, generation: generation)
-        case .articles, .reader, .editor, .graph, .canvas, .chat, .photos, .mediaLibrary, .settings:
+        case .canvas, .chat, .photos, .mediaLibrary, .settings:
             break
         }
+    }
+
+    func ensureDashboardLoaded() {
+        guard storageReady, !isDashboardLoaded, dashboardLoadError == nil,
+              workspaceAncillaryLoadTask == nil else { return }
+        ensureAncillaryDomainLoaded(.dashboard, generation: workspaceGeneration)
     }
 
     func ensureDashboardTodosLoaded() {
@@ -179,6 +208,10 @@ extension NativeAppModel {
                 switch domain {
                 case .dashboard:
                     await self.reloadDashboard()
+                    return
+                case .articleDirectory:
+                    try await self.reloadWorkspaceResources()
+                    return
                 case .moments:
                     try await self.reloadMomentFeed(refreshesFacets: true)
                     return
@@ -187,6 +220,8 @@ extension NativeAppModel {
                 case .todos:
                     try await self.reloadTodos()
                 case .trash:
+                    let loadingID = self.loadingOperations.begin(.trash)
+                    defer { self.loadingOperations.end(loadingID) }
                     let items = try await self.store.listTrash()
                     guard !Task.isCancelled, generation == self.workspaceGeneration else { return }
                     self.trashItems = items
@@ -207,6 +242,9 @@ extension NativeAppModel {
     }
 
     private func reloadAfterMarkdownSourceChanges(_ result: NativeMarkdownSyncResult) async throws {
+        let generation = workspaceGeneration
+        let navigationRequest = articleNavigationGeneration
+        let activeStore = store
         let plan = NativeMarkdownRefreshPlan(
             result: result,
             selectedArticleSlug: selectedSlug
@@ -218,7 +256,8 @@ extension NativeAppModel {
         }
 
         let affectedSlugs = result.affectedArticleSlugs
-        let refreshed = try await store.listArticleSummaries(slugs: affectedSlugs)
+        let refreshed = try await activeStore.listArticleSummaries(slugs: affectedSlugs)
+        guard !Task.isCancelled, generation == workspaceGeneration else { return }
         var summariesBySlug = Dictionary(uniqueKeysWithValues: articles.map { ($0.slug, $0) })
         for slug in affectedSlugs { summariesBySlug.removeValue(forKey: slug) }
         for summary in refreshed { summariesBySlug[summary.slug] = summary }
@@ -227,18 +266,25 @@ extension NativeAppModel {
             return $0.slug < $1.slug
         }
         await replaceArticleSummaries(summaries)
-        workspaceResources = try await store.listWorkspaceResources()
+        guard !Task.isCancelled, generation == workspaceGeneration else { return }
+        if needsWorkspaceResourceRefresh {
+            try await reloadWorkspaceResources()
+        }
+        guard !Task.isCancelled, generation == workspaceGeneration else { return }
         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateArticleListSearch(searchText, debounce: false)
         }
-        if plan.reloadsKnowledgeGraph {
+        if plan.reloadsKnowledgeGraph, section == .graph {
             try await reloadKnowledgeGraph()
         }
         if plan.reloadsTrash {
-            trashItems = try await store.listTrash()
+            let loadedTrash = try await activeStore.listTrash()
+            guard !Task.isCancelled, generation == workspaceGeneration else { return }
+            trashItems = loadedTrash
         }
 
-        guard plan.reloadsSelectedArticle, !isEditorDirty, let selectedSlug else { return }
+        guard !Task.isCancelled, generation == workspaceGeneration else { return }
+        guard plan.reloadsSelectedArticle, navigationRequest == articleNavigationGeneration, !isEditorDirty, let selectedSlug else { return }
         guard let selected = articleSummary(for: selectedSlug) else {
             articleTabs.removeAll(where: { $0.slug == selectedSlug })
             recentArticleSlugs.removeAll(where: { $0 == selectedSlug })
@@ -253,15 +299,12 @@ extension NativeAppModel {
             return
         }
 
-        let previousSection = section
         try await displayArticle(
             selected,
             disposition: .refreshActiveTab,
-            recordsPageView: false
+            recordsPageView: false,
+            showsReader: false
         )
-        if previousSection != .reader {
-            section = previousSection
-        }
     }
 
     var isMarkdownSourceReadOnly: Bool { activeMarkdownWorkspaceMode.isReadOnly }
@@ -329,12 +372,11 @@ extension NativeAppModel {
 
     private func processPendingMarkdownSourceChanges(generation: Int) async {
         defer {
-            markdownSourceSyncTask = nil
-            if generation == workspaceGeneration, !pendingMarkdownSourceChanges.isEmpty {
-                enqueueMarkdownSourceChanges(
-                    NativeMarkdownSourceChangeSet(),
-                    generation: generation
-                )
+            if !Task.isCancelled, generation == workspaceGeneration {
+                markdownSourceSyncTask = nil
+                if !pendingMarkdownSourceChanges.isEmpty {
+                    enqueueMarkdownSourceChanges(NativeMarkdownSourceChangeSet(), generation: generation)
+                }
             }
         }
         guard generation == workspaceGeneration else { return }
@@ -358,19 +400,21 @@ extension NativeAppModel {
                     changedDirectoryPrefixes: changes.directoryPrefixes
                 )
             }
-            guard generation == workspaceGeneration else { return }
+            guard !Task.isCancelled, generation == workspaceGeneration else { return }
             if result.didChange { try await reloadAfterMarkdownSourceChanges(result) }
-            if !result.didChange, changes.reloadsResources {
-                workspaceResources = try await store.listWorkspaceResources()
+            if !result.didChange, changes.reloadsResources, needsWorkspaceResourceRefresh {
+                try await reloadWorkspaceResources()
             }
+            guard !Task.isCancelled, generation == workspaceGeneration else { return }
             if changes.reloadsPortableSidecar || changes.requiresFullScan {
                 try await importPortableSidecarAfterExternalChange()
             }
+            guard !Task.isCancelled, generation == workspaceGeneration else { return }
             if !result.warnings.isEmpty {
                 errorMessage = result.warnings.joined(separator: "\n")
             }
         } catch {
-            guard generation == workspaceGeneration else { return }
+            guard !Task.isCancelled, generation == workspaceGeneration else { return }
             errorMessage = NativeLocalization.text("Markdown 自动同步失败：\(error.localizedDescription)")
         }
     }
@@ -381,13 +425,14 @@ extension NativeAppModel {
         let sourceState = try await nextStore.markdownWorkspaceSourceState()
         let sourceURL = try await nextStore.markdownSourceDirectoryURL()
         let portableStatus = try await nextStore.portableSidecarStatus()
+        try Task.checkCancellation()
+        storageReady = false
         stopMarkdownSourceMonitor()
         articleAncillaryLoadTask?.cancel()
         articlePostSaveTask?.cancel()
         editorRecoveryTask?.cancel()
         backupOverviewTask?.cancel()
         compatibilityExportTask?.cancel()
-        workspaceAncillaryLoadTask?.cancel()
         privacyReloadTask?.cancel()
         articleListSearchTask?.cancel()
         globalSearchTask?.cancel()
@@ -447,6 +492,7 @@ extension NativeAppModel {
         pendingEditorMediaCleanup = []
         editorOriginalArticle = nil
         momentDraft = NativeMomentDraft()
+        momentComposer.saveMessage = nil
         editingMomentID = nil
         concealedMomentDrafts = [:]
         concealedQuestionAnswerDrafts = [:]
@@ -471,16 +517,13 @@ extension NativeAppModel {
         momentDateFilter = .all
         showsOnlyFavoriteMoments = false
         section = .dashboard
-        try await reloadArticleLibraryState()
+        try await reloadArticleLibraryMetadata()
         await restoreArticleNavigationState()
         try await restoreLatestUnsavedArticleDraftIfNeeded()
+        try Task.checkCancellation()
         startMarkdownSourceMonitor()
-        let generation = workspaceGeneration
-        scheduleWorkspaceAncillaryReload(generation: generation)
-        enqueueMarkdownSourceChanges(
-            NativeMarkdownSourceChangeSet(requiresFullScan: true),
-            generation: generation
-        )
+        storageReady = true
+        scheduleWorkspaceAncillaryReload(generation: workspaceGeneration)
     }
 
 }

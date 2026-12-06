@@ -3,7 +3,8 @@ import Foundation
 extension LocalBlogStore {
     func listWorkspaceArticleFolders() throws -> [String] {
         try prepare()
-        let folders = try workspaceResourceRecords(
+        try FileManager.default.createDirectory(at: articlesURL, withIntermediateDirectories: true)
+        let folders = try Self.workspaceResourceRecords(
             at: articlesURL,
             storage: .markdownSource,
             includesFiles: false,
@@ -12,45 +13,65 @@ extension LocalBlogStore {
         return Set(folders.map { NativeArticleDirectoryPolicy.displayFolderPath($0.relativePath) }).sorted()
     }
 
-    func listWorkspaceResources() throws -> [NativeWorkspaceResourceNode] {
+    func listWorkspaceResources() async throws -> [NativeWorkspaceResourceNode] {
+        try Task.checkCancellation()
         try prepare()
+        let database = try db()
+        let sourceURL = articlesURL
+        let managedMediaURL = mediaURL
+        let includesPrivate = showsPrivateContent
         let articles = try allArticleSummaries()
         var hiddenPaths = Set<String>()
-        if !showsPrivateContent {
-            try db().query("SELECT source_relative_path FROM articles WHERE is_private = 1") { row in
+        if !includesPrivate {
+            try database.query("SELECT source_relative_path FROM articles WHERE is_private = 1") { row in
                 if let path = row.text(at: 0) { hiddenPaths.insert(path) }
             }
         }
-        let sourceRecords = try workspaceResourceRecords(
-            at: articlesURL,
-            storage: .markdownSource,
-            placementFolder: { relativePath in
-                relativePath.split(separator: "/").dropLast().joined(separator: "/")
-            }
-        ).filter { !hiddenPaths.contains($0.relativePath) }
-        let articleBySlug = Dictionary(uniqueKeysWithValues: articles.map { ($0.slug, $0) })
+        let excludedPaths = hiddenPaths
+        let foldersBySlug = Dictionary(uniqueKeysWithValues: articles.map { ($0.slug, $0.sourceFolderPath) })
         let mediaDisplayNames = try workspaceMediaDisplayNames(articles: articles)
-        let mediaRecords = try workspaceResourceRecords(
-            at: mediaURL,
-            storage: .managedMedia,
-            includesDirectories: false,
-            placementFolder: { relativePath in
-                let ownerSlug = relativePath.split(separator: "/").first.map(String.init)
-                return ownerSlug.flatMap { articleBySlug[$0]?.sourceFolderPath } ?? ""
-            },
-            ownerArticleSlug: { relativePath in
-                let ownerSlug = relativePath.split(separator: "/").first.map(String.init)
-                guard let ownerSlug, articleBySlug[ownerSlug] != nil else { return nil }
-                return ownerSlug
-            },
-            displayName: { relativePath in
-                mediaDisplayNames[relativePath]
-            }
-        ).filter { $0.ownerArticleSlug != nil }
-        return NativeWorkspaceResourceTree.build(
-            articles: articles,
-            records: sourceRecords + mediaRecords
-        )
+        try FileManager.default.createDirectory(at: sourceURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: managedMediaURL, withIntermediateDirectories: true)
+
+        // Release the store actor during the read-only filesystem traversal so
+        // article and dashboard queries can keep using SQLite.
+        let scan = Task.detached {
+            let sourceRecords = try Self.workspaceResourceRecords(
+                at: sourceURL,
+                storage: .markdownSource,
+                placementFolder: { relativePath in
+                    relativePath.split(separator: "/").dropLast().joined(separator: "/")
+                }
+            ).filter { !excludedPaths.contains($0.relativePath) }
+            let mediaRecords = try Self.workspaceResourceRecords(
+                at: managedMediaURL,
+                storage: .managedMedia,
+                includesDirectories: false,
+                allowedTopLevelDirectories: Set(foldersBySlug.keys),
+                placementFolder: { relativePath in
+                    let ownerSlug = relativePath.split(separator: "/").first.map(String.init)
+                    return ownerSlug.flatMap { foldersBySlug[$0] } ?? ""
+                },
+                ownerArticleSlug: { relativePath in
+                    let ownerSlug = relativePath.split(separator: "/").first.map(String.init)
+                    guard let ownerSlug, foldersBySlug[ownerSlug] != nil else { return nil }
+                    return ownerSlug
+                },
+                displayName: { mediaDisplayNames[$0] }
+            ).filter { $0.ownerArticleSlug != nil }
+            return sourceRecords + mediaRecords
+        }
+        let records = try await withTaskCancellationHandler {
+            try await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
+        try Task.checkCancellation()
+        try WorkspaceStorageLifecycle.requireAvailable(rootURL)
+        guard try db() === database, articlesURL == sourceURL, showsPrivateContent == includesPrivate else {
+            throw CancellationError()
+        }
+        return NativeWorkspaceResourceTree.build(articles: articles, records: records)
     }
 
     func createWorkspaceFolder(relativePath: String) throws {
@@ -63,8 +84,8 @@ extension LocalBlogStore {
         let root = articlesURL.standardizedFileURL.resolvingSymlinksInPath()
         let destination = root.appendingPathComponent(safePath, isDirectory: true).standardizedFileURL
         let resolvedParent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
-        guard workspaceURL(destination, isInside: root),
-              workspaceURL(resolvedParent, isInside: root) else {
+        guard Self.workspaceURL(destination, isInside: root),
+              Self.workspaceURL(resolvedParent, isInside: root) else {
             throw NativeStoreError.fileSystem(NativeLocalization.text("文件夹路径超出资料库"))
         }
         guard !FileManager.default.fileExists(atPath: destination.path) else {
@@ -135,8 +156,8 @@ extension LocalBlogStore {
         for path in paths {
             let url = root.appendingPathComponent(path).standardizedFileURL
             let resolved = url.resolvingSymlinksInPath()
-            guard workspaceURL(url, isInside: root),
-                  workspaceURL(resolved, isInside: root),
+            guard Self.workspaceURL(url, isInside: root),
+                  Self.workspaceURL(resolved, isInside: root),
                   url.path != root.path else {
                 throw NativeStoreError.fileSystem(NativeLocalization.text("不能删除资料库根目录"))
             }
@@ -159,17 +180,17 @@ extension LocalBlogStore {
         }
     }
 
-    private func workspaceResourceRecords(
+    private static func workspaceResourceRecords(
         at rootURL: URL,
         storage: NativeWorkspaceResourceStorage,
         includesDirectories: Bool = true,
         includesFiles: Bool = true,
+        allowedTopLevelDirectories: Set<String>? = nil,
         placementFolder: (String) -> String,
         ownerArticleSlug: (String) -> String? = { _ in nil },
         displayName: (String) -> String? = { _ in nil }
     ) throws -> [NativeWorkspaceResourceRecord] {
         let root = rootURL.standardizedFileURL.resolvingSymlinksInPath()
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         guard let enumerator = FileManager.default.enumerator(
             at: root,
@@ -182,10 +203,22 @@ extension LocalBlogStore {
 
         var records: [NativeWorkspaceResourceRecord] = []
         for case let url as URL in enumerator {
+            try Task.checkCancellation()
             let values = try? url.resourceValues(forKeys: keys)
             if values?.isSymbolicLink == true {
                 enumerator.skipDescendants()
                 continue
+            }
+            if let allowedTopLevelDirectories, enumerator.level == 1 {
+                if values?.isDirectory == true {
+                    let topName = url.lastPathComponent.precomposedStringWithCanonicalMapping
+                    if !allowedTopLevelDirectories.contains(topName) {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                } else {
+                    continue
+                }
             }
             guard values?.isDirectory == true || values?.isRegularFile == true else { continue }
             let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
@@ -227,7 +260,7 @@ extension LocalBlogStore {
                 names[path] = banner.name
             }
         }
-        try db().query("SELECT media_json FROM articles WHERE deleted_at IS NULL AND \(contentVisibility())") { row in
+        try db().query("SELECT media_json FROM articles WHERE deleted_at IS NULL AND media_json <> '[]' AND \(contentVisibility())") { row in
             guard let raw = row.text(at: 0) else { return }
             let media: [NativeMedia] = try decode(raw)
             for item in media {
@@ -270,10 +303,10 @@ extension LocalBlogStore {
             let resolvedSource = source.resolvingSymlinksInPath()
             let resolvedDestinationParent = destination.deletingLastPathComponent()
                 .resolvingSymlinksInPath()
-            guard workspaceURL(source, isInside: root),
-                  workspaceURL(destination, isInside: root),
-                  workspaceURL(resolvedSource, isInside: root),
-                  workspaceURL(resolvedDestinationParent, isInside: root) else {
+            guard Self.workspaceURL(source, isInside: root),
+                  Self.workspaceURL(destination, isInside: root),
+                  Self.workspaceURL(resolvedSource, isInside: root),
+                  Self.workspaceURL(resolvedDestinationParent, isInside: root) else {
                 throw NativeStoreError.fileSystem(NativeLocalization.text("资源路径超出资料库"))
             }
             let values = try? source.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
@@ -373,7 +406,7 @@ extension LocalBlogStore {
             .precomposedStringWithCanonicalMapping
     }
 
-    private func workspaceURL(_ url: URL, isInside root: URL) -> Bool {
+    private static func workspaceURL(_ url: URL, isInside root: URL) -> Bool {
         let rootPath = root.standardizedFileURL.path
         let path = url.standardizedFileURL.path
         return path == rootPath || path.hasPrefix(rootPath + "/")
@@ -381,7 +414,7 @@ extension LocalBlogStore {
 
     private func removeEmptyWorkspaceParents(startingAt start: URL, root: URL) {
         var directory = start.standardizedFileURL
-        while directory.path != root.path, workspaceURL(directory, isInside: root) {
+        while directory.path != root.path, Self.workspaceURL(directory, isInside: root) {
             guard let contents = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
                   contents.isEmpty else { return }
             try? FileManager.default.removeItem(at: directory)

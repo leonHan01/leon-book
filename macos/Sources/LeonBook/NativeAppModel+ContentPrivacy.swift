@@ -69,7 +69,6 @@ extension NativeAppModel {
         articleNavigationGeneration += 1
         momentFeedGeneration += 1
         questionListGeneration += 1
-        workspaceAncillaryLoadTask?.cancel()
         articlePostSaveTask?.cancel()
         articleAncillaryLoadTask?.cancel()
         articleListSearchTask?.cancel()

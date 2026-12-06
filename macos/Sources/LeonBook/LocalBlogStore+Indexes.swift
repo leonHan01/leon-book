@@ -85,16 +85,19 @@ extension LocalBlogStore {
         let version = try database.text(
             "SELECT value FROM metadata WHERE key = 'article_derived_indexes_v1'"
         )
-        guard version != "links-mentions-v2" else { return }
+        guard version != "links-mentions-v3-rowid" else { return }
 
-        var documents: [(slug: String, body: String)] = []
+        var documents: [(rowid: Int, slug: String, body: String, searchBody: String)] = []
         try database.query(
-            "SELECT slug, body FROM articles WHERE deleted_at IS NULL ORDER BY slug"
+            "SELECT rowid, slug, body, COALESCE(search_body, body) FROM articles WHERE deleted_at IS NULL ORDER BY slug"
         ) { row in
-            guard let slug = row.text(at: 0), let body = row.text(at: 1) else {
+            guard let rowid = row.integer(at: 0),
+                  let slug = row.text(at: 1),
+                  let body = row.text(at: 2),
+                  let searchBody = row.text(at: 3) else {
                 throw NativeStoreError.fileSystem(NativeLocalization.text("SQLite：文章派生索引迁移记录不完整"))
             }
-            documents.append((slug, body))
+            documents.append((rowid, slug, body, searchBody))
         }
 
         try database.transaction {
@@ -106,14 +109,17 @@ extension LocalBlogStore {
                     body: document.body,
                     into: database
                 )
+                let indexedBody = RichArticleDocument.isHTML(document.searchBody)
+                    ? RichArticleDocument.plainText(document.body)
+                    : document.searchBody
                 try database.execute(
-                    "INSERT INTO article_mention_search(source_slug, body) VALUES(?, ?)",
-                    values: [.text(document.slug), .text(document.body)]
+                    "INSERT INTO article_mention_search(rowid, source_slug, body) VALUES(?, ?, ?)",
+                    values: [.integer(document.rowid), .text(document.slug), .text(indexedBody)]
                 )
             }
             try database.execute("""
             INSERT OR REPLACE INTO metadata(key, value)
-            VALUES('article_derived_indexes_v1', 'links-mentions-v2')
+            VALUES('article_derived_indexes_v1', 'links-mentions-v3-rowid')
             """)
         }
     }
@@ -123,7 +129,7 @@ extension LocalBlogStore {
         let version = try database.text(
             "SELECT value FROM metadata WHERE key = 'search_acceleration_v1'"
         )
-        guard version != "normalized-short-v3" else { return }
+        guard version != "normalized-short-v4-rowid" else { return }
 
         let articles = try allArticles()
         let moments = try allMoments()
@@ -172,7 +178,7 @@ extension LocalBlogStore {
             }
             try database.execute("""
             INSERT OR REPLACE INTO metadata(key, value)
-            VALUES('search_acceleration_v1', 'normalized-short-v3')
+            VALUES('search_acceleration_v1', 'normalized-short-v4-rowid')
             """)
         }
     }
@@ -324,16 +330,42 @@ extension LocalBlogStore {
         }
     }
 
-    func articleSearchSource(_ article: NativeArticle) -> [String] {
+    func articleSearchSource(_ article: NativeArticle, plainBody: String? = nil) -> [String] {
         [
             article.title,
             NativeArticleAlias.values(from: article.properties).joined(separator: " "),
-            RichArticleDocument.plainText(article.body),
+            plainBody ?? RichArticleDocument.plainText(article.body),
             article.excerpt,
             article.tags.joined(separator: " "),
             article.category,
             article.properties.map { "\($0.key) \($0.value.searchText)" }.joined(separator: " "),
         ]
+    }
+
+    private func shortSearchRowID(
+        type: String,
+        id: String,
+        in database: SQLiteDatabase
+    ) throws -> Int? {
+        switch type {
+        case "article":
+            return try database.integer(
+                "SELECT rowid FROM articles WHERE slug = ?",
+                values: [.text(id)]
+            ).map { $0 * 4 }
+        case "moment":
+            return try database.integer(
+                "SELECT rowid FROM moments WHERE id = ?",
+                values: [.text(id)]
+            ).map { $0 * 4 + 1 }
+        case "question":
+            return try database.integer(
+                "SELECT rowid FROM questions WHERE id = ?",
+                values: [.text(id)]
+            ).map { $0 * 4 + 2 }
+        default:
+            return nil
+        }
     }
 
     func replaceShortSearchDocument(
@@ -343,17 +375,32 @@ extension LocalBlogStore {
         isActive: Bool,
         in database: SQLiteDatabase
     ) throws {
-        try database.execute("""
-        DELETE FROM content_short_search
-        WHERE document_type = ? AND document_id = ?
-        """, values: [.text(type), .text(id)])
+        let ftsRowID = try shortSearchRowID(type: type, id: id, in: database)
+        if let ftsRowID {
+            try database.execute(
+                "DELETE FROM content_short_search WHERE rowid = ?",
+                values: [.integer(ftsRowID)]
+            )
+        } else {
+            try database.execute("""
+            DELETE FROM content_short_search
+            WHERE document_type = ? AND document_id = ?
+            """, values: [.text(type), .text(id)])
+        }
         guard isActive else { return }
         let terms = shortSearchTerms(source)
         guard !terms.isEmpty else { return }
-        try database.execute("""
-        INSERT INTO content_short_search(document_type, document_id, terms)
-        VALUES(?, ?, ?)
-        """, values: [.text(type), .text(id), .text(terms)])
+        if let ftsRowID {
+            try database.execute("""
+            INSERT INTO content_short_search(rowid, document_type, document_id, terms)
+            VALUES(?, ?, ?, ?)
+            """, values: [.integer(ftsRowID), .text(type), .text(id), .text(terms)])
+        } else {
+            try database.execute("""
+            INSERT INTO content_short_search(document_type, document_id, terms)
+            VALUES(?, ?, ?)
+            """, values: [.text(type), .text(id), .text(terms)])
+        }
     }
 
     private func shortSearchTerms(_ source: [String]) -> String {
@@ -381,7 +428,7 @@ extension LocalBlogStore {
             }
         }
         flush()
-        return terms.sorted().joined(separator: " ")
+        return terms.joined(separator: " ")
     }
 
     func normalizedSearchIdentity(_ value: String) -> String {

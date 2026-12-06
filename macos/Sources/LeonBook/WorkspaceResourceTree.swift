@@ -1,5 +1,10 @@
 import Foundation
 
+struct NativeArticleLibraryLocation: Codable, Equatable, Sendable {
+    let workspace: String
+    let sourceDirectory: String
+}
+
 enum NativeWorkspaceResourceStorage: String, Hashable, Sendable {
     case markdownSource
     case managedMedia
@@ -109,6 +114,8 @@ struct NativeWorkspaceResourceNode: Identifiable, Hashable, Sendable {
 }
 
 enum NativeWorkspaceResourceTree {
+    static func folderID(for path: String) -> String { "workspace-folder:\(path)" }
+
     private final class FolderBox {
         let name: String
         let path: String
@@ -275,7 +282,7 @@ enum NativeWorkspaceResourceTree {
         let folderNodes = folder.childFolders.values.map { child -> NativeWorkspaceResourceNode in
             let children = materializeChildren(of: child)
             return NativeWorkspaceResourceNode(
-                id: "workspace-folder:\(child.path)",
+                id: folderID(for: child.path),
                 kind: .folder,
                 storage: .markdownSource,
                 name: child.name,

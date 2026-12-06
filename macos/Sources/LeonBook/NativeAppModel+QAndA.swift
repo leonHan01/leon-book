@@ -172,8 +172,9 @@ extension NativeAppModel {
             payload: ["kind": "question"]
         )
         guard !isBackingUp, !isPublishingQuestion else { return false }
+        let workspace = workspaceGeneration
         isPublishingQuestion = true
-        defer { isPublishingQuestion = false }
+        defer { if workspace == workspaceGeneration { isPublishingQuestion = false } }
         do {
             try FirstPartyPublicationPolicy.validate(.init(
                 kind: .question,
@@ -186,11 +187,11 @@ extension NativeAppModel {
                 tags: NativeQuestionTag.parse(tagsText),
                 isPrivate: isPrivate
             )
+            guard workspace == workspaceGeneration else { return true }
             questionSearchText = ""
             selectedQuestionTag = nil
-            try await reloadQuestionList(selecting: saved.id)
-            scheduleBackup()
-            errorMessage = nil
+            await refreshPublishedQuestion(selecting: saved.id, workspace: workspace)
+            guard workspace == workspaceGeneration else { return true }
             recordFirstPartyModuleEvent(
                 moduleID: PublishingFirstPartyModule.id,
                 name: "publishing.completed",
@@ -198,7 +199,7 @@ extension NativeAppModel {
             )
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            if workspace == workspaceGeneration { errorMessage = error.localizedDescription }
             return false
         }
     }
@@ -266,14 +267,17 @@ extension NativeAppModel {
         discardUnreferencedMedia([image])
     }
 
-    func beginEditingQuestionAnswer(_ answer: NativeQuestionAnswer) {
-        guard !isPublishingQuestionAnswer, answer.questionID == selectedQuestion?.id else { return }
+    @discardableResult
+    func beginEditingQuestionAnswer(_ answer: NativeQuestionAnswer) -> Bool {
+        guard !isPublishingQuestionAnswer, answer.questionID == selectedQuestion?.id else { return false }
+        if editingQuestionAnswerID == answer.id { return true }
         if !questionAnswerDraft.isEmpty || editingQuestionAnswerID != nil {
-            guard confirmDiscardQuestionAnswerDraft() else { return }
+            guard confirmDiscardQuestionAnswerDraft() else { return false }
         }
         let discardedMedia = questionSession.beginEditing(answer)
         discardUnreferencedMedia(discardedMedia)
         errorMessage = nil
+        return true
     }
 
     func cancelQuestionAnswerEditing() {
@@ -296,32 +300,43 @@ extension NativeAppModel {
         )
         guard !isBackingUp, !isUploadingMedia, !isPublishingQuestionAnswer,
               let selectedQuestion, !questionAnswerDraft.isEmpty else { return false }
+        let workspace = workspaceGeneration
+        let submittedDraft = questionAnswerDraft
+        let submittedID = editingQuestionAnswerID
         isPublishingQuestionAnswer = true
-        defer { isPublishingQuestionAnswer = false }
+        defer { if workspace == workspaceGeneration { isPublishingQuestionAnswer = false } }
         do {
             try FirstPartyPublicationPolicy.validate(.init(
                 kind: .answer,
-                body: questionAnswerDraft.body,
-                attachmentCount: questionAnswerDraft.images.count
+                body: submittedDraft.body,
+                attachmentCount: submittedDraft.images.count
             ))
-            if let editingQuestionAnswerID, let editingQuestionAnswerUpdatedAt {
-                _ = try await store.updateQuestionAnswer(
-                    id: editingQuestionAnswerID,
-                    body: questionAnswerDraft.body,
-                    images: questionAnswerDraft.images,
+            let saved: NativeQuestionAnswer
+            if let submittedID, let editingQuestionAnswerUpdatedAt {
+                saved = try await store.updateQuestionAnswer(
+                    id: submittedID,
+                    body: submittedDraft.body,
+                    images: submittedDraft.images,
                     expectedUpdatedAt: editingQuestionAnswerUpdatedAt
                 )
             } else {
-                _ = try await store.saveQuestionAnswer(
+                saved = try await store.saveQuestionAnswer(
                     questionID: selectedQuestion.id,
-                    body: questionAnswerDraft.body,
-                    images: questionAnswerDraft.images
+                    body: submittedDraft.body,
+                    images: submittedDraft.images
                 )
             }
-            questionSession.discardAnswerDraft()
-            try await reloadQuestionList(selecting: selectedQuestion.id)
-            scheduleBackup()
-            errorMessage = nil
+            guard workspace == workspaceGeneration else { return true }
+            if self.selectedQuestion?.id == selectedQuestion.id, editingQuestionAnswerID == submittedID {
+                if questionAnswerDraft == submittedDraft {
+                    questionSession.discardAnswerDraft()
+                } else {
+                    editingQuestionAnswerID = saved.id
+                    editingQuestionAnswerUpdatedAt = saved.updatedAt
+                }
+            }
+            await refreshPublishedQuestion(selecting: self.selectedQuestion?.id, workspace: workspace)
+            guard workspace == workspaceGeneration else { return true }
             recordFirstPartyModuleEvent(
                 moduleID: PublishingFirstPartyModule.id,
                 name: "publishing.completed",
@@ -329,12 +344,25 @@ extension NativeAppModel {
             )
             return true
         } catch {
+            guard workspace == workspaceGeneration else { return false }
             if let storeError = error as? NativeStoreError,
                case .questionAnswerConflict = storeError {
-                try? await reloadQuestionList(selecting: selectedQuestion.id)
+                try? await reloadQuestionList()
             }
-            errorMessage = error.localizedDescription
+            if workspace == workspaceGeneration { errorMessage = error.localizedDescription }
             return false
+        }
+    }
+
+    private func refreshPublishedQuestion(selecting id: String?, workspace: Int) async {
+        scheduleBackup()
+        do {
+            try await reloadQuestionList(selecting: id)
+            if workspace == workspaceGeneration { errorMessage = nil }
+        } catch {
+            if workspace == workspaceGeneration {
+                errorMessage = NativeLocalization.text("已保存，刷新问答列表失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -343,8 +371,8 @@ extension NativeAppModel {
         let alert = NSAlert()
         alert.messageText = NativeLocalization.text("放弃未发布的回答？")
         alert.informativeText = NativeLocalization.text("当前回答草稿中的 Markdown 内容和图片将被放弃。")
-        alert.addButton(withTitle: NativeLocalization.text("放弃"))
         alert.addButton(withTitle: NativeLocalization.text("继续编辑"))
-        return alert.runModal() == .alertFirstButtonReturn
+        alert.addButton(withTitle: NativeLocalization.text("放弃")).hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }

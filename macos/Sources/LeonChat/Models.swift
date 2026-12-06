@@ -239,6 +239,110 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+private final class BoundedDocumentDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var failure: Error?
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    func run(request: URLRequest, configuration: URLSessionConfiguration) async throws -> Data {
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                let dataTask = session.dataTask(with: request)
+                task = dataTask
+                lock.unlock()
+                dataTask.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            let activeTask = task
+            lock.unlock()
+            activeTask?.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            recordFailure(ClientError.message("附件不存在、已清空或无权访问。"))
+            completionHandler(.cancel)
+            return
+        }
+        guard response.expectedContentLength <= Int64(maxBytes) else {
+            recordFailure(ClientError.message("附件过大。"))
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > 0 {
+            lock.lock()
+            buffer.reserveCapacity(Int(response.expectedContentLength))
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if buffer.count + data.count > maxBytes {
+            if failure == nil { failure = ClientError.message("附件过大。") }
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let recordedError = failure
+        let resultData = buffer
+        buffer = Data()
+        self.task = nil
+        lock.unlock()
+        session.finishTasksAndInvalidate()
+        guard let cont else { return }
+        if let recordedError {
+            cont.resume(throwing: recordedError)
+        } else if let error {
+            cont.resume(throwing: error)
+        } else {
+            cont.resume(returning: resultData)
+        }
+    }
+
+    private func recordFailure(_ error: Error) {
+        lock.lock()
+        if failure == nil { failure = error }
+        lock.unlock()
+    }
+}
+
 final class MessageAPI: NotificationAPI, @unchecked Sendable {
     let base: URL
     private let token: String
@@ -325,10 +429,7 @@ final class MessageAPI: NotificationAPI, @unchecked Sendable {
         guard UUID(uuidString:id) != nil else {throw ClientError.message("附件标识无效。")}
         let path=favorite.map {"api/device-messages/favorites/\($0)/documents/"} ?? "api/device-messages/documents/"
         var req=URLRequest(url:base.appendingPathComponent(path+id));req.timeoutInterval=60;req.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization")
-        let (stream,response)=try await session.bytes(for:req)
-        guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else {stream.task.cancel();throw ClientError.message("附件不存在、已清空或无权访问。")}
-        guard response.expectedContentLength<=10*1024*1024 else {stream.task.cancel();throw ClientError.message("附件过大。")}
-        var bytes=Data();for try await byte in stream {guard bytes.count<10*1024*1024 else {stream.task.cancel();throw ClientError.message("附件过大。")};bytes.append(byte)};return bytes
+        return try await BoundedDocumentDownload(maxBytes: 10 * 1024 * 1024).run(request: req, configuration: session.configuration)
     }
     func uploadImage(id: String, conversation: String, data: Data) async throws -> ChatImage {
         guard UUID(uuidString: id) != nil, data.count <= 5 * 1024 * 1024 else { throw ClientError.message("图片无效或过大") }

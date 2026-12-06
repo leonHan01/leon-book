@@ -2,6 +2,8 @@ import { articleFolderPath } from './article-directories.js';
 import { editableFields } from './editor.js';
 
 const cachedBodies = new WeakMap();
+const cachedBodiesByIdentity = new Map();
+const maxCachedBodyEntries = 2000;
 const blockElements = 'article, section, div, p, br, h1, h2, h3, h4, h5, h6, blockquote, li, pre, td, th, figure, figcaption';
 
 export function searchText(text) {
@@ -12,6 +14,14 @@ function readableBody(article) {
   let body = cachedBodies.get(article);
   if (body) return body;
   const fields = editableFields('articles', article);
+  const identityKey = article?.slug ? `${article.slug}\0${article.updatedAt ?? ''}` : null;
+  if (identityKey) {
+    const cached = cachedBodiesByIdentity.get(identityKey);
+    if (cached && cached.format === fields.format && cached.raw === fields.body) {
+      cachedBodies.set(article, cached.value);
+      return cached.value;
+    }
+  }
   let text = fields.body;
   if (fields.format === 'html') {
     // Template content stays inert, including any resource URLs in the article.
@@ -27,6 +37,12 @@ function readableBody(article) {
   text = text.normalize('NFC').replace(/\s+/g, ' ').trim();
   body = { text, searchable: text.toLocaleLowerCase() };
   cachedBodies.set(article, body);
+  if (identityKey) {
+    if (cachedBodiesByIdentity.size >= maxCachedBodyEntries) {
+      cachedBodiesByIdentity.delete(cachedBodiesByIdentity.keys().next().value);
+    }
+    cachedBodiesByIdentity.set(identityKey, { format: fields.format, raw: fields.body, value: body });
+  }
   return body;
 }
 

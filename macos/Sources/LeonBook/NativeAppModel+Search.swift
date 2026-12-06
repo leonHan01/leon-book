@@ -70,7 +70,6 @@ extension NativeAppModel {
                 permission: .contentRead,
                 action: "快速打开"
               ) else { return }
-        globalSearchText = ""
         searchPresentation = .quickOpen
         updateGlobalSearch("", articlesOnly: true, debounce: false)
     }
@@ -87,7 +86,7 @@ extension NativeAppModel {
         globalSearchTask?.cancel()
         globalSearchTask = nil
         globalSearchGeneration += 1
-        globalSearchText = query
+        if !articlesOnly { globalSearchText = query }
         globalSearchResults = []
         isSearchingGlobally = false
         guard isSearchModuleEnabled else { return }

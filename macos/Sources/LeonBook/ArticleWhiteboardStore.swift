@@ -66,16 +66,23 @@ enum ArticleWhiteboardData {
 extension LocalBlogStore {
     // Immutable media belongs to the workspace, not an article slug. Old revisions
     // remain available to undo, draft recovery and article history, including trash.
-    func saveWhiteboard(scene: String, preview: String) throws -> ArticleWhiteboardAsset {
+    func saveWhiteboard(scene: String, preview: String) async throws -> ArticleWhiteboardAsset {
         try prepare()
         try requireWritableArticleSource()
-        let sourceData = try ArticleWhiteboardData.sceneData(scene)
-        let previewData = try ArticleWhiteboardData.previewData(preview)
-        var digest = SHA256()
-        digest.update(data: sourceData)
-        digest.update(data: previewData)
-        let revision = digest.finalize().map { String(format: "%02x", $0) }.joined()
         let directory = try whiteboardDirectory(create: true)
+        // Parse and hash large Excalidraw scenes and base64 PNG previews off the
+        // store actor so concurrent reads and autosaves are not stalled.
+        let prepared = try await Task.detached(priority: .userInitiated) { () throws -> (Data, Data, String) in
+            let sourceData = try ArticleWhiteboardData.sceneData(scene)
+            let previewData = try ArticleWhiteboardData.previewData(preview)
+            var digest = SHA256()
+            digest.update(data: sourceData)
+            digest.update(data: previewData)
+            let revision = digest.finalize().map { String(format: "%02x", $0) }.joined()
+            return (sourceData, previewData, revision)
+        }.value
+        try Task.checkCancellation()
+        let (sourceData, previewData, revision) = prepared
         let sourceURL = directory.appendingPathComponent(revision + ".excalidraw")
         let previewURL = directory.appendingPathComponent(revision + ".png")
         // Only publish references after both files exist. A failed second write

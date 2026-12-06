@@ -109,15 +109,22 @@ export function createArticleRichEditor(initial, { chooseImages, onChange, resol
     [tool(label, () => command(commandName, value)), commandName, value]);
   for (const [control] of controls) control.setAttribute('aria-pressed', 'false');
   tool('插图', () => { rememberSelection(); chooseImages(); });
-  document.addEventListener('selectionchange', () => {
-    if (!rememberSelection()) return;
+  let selectionFrame = 0;
+  function updateToolbarState() {
+    selectionFrame = 0;
+    if (abort.signal.aborted || !rememberSelection()) return;
     for (const [control, name, value] of controls) {
       const current = value
         ? String(document.queryCommandValue(name)).toLowerCase() === value
         : document.queryCommandState(name);
-      control.setAttribute('aria-pressed', String(current));
+      const next = String(current);
+      if (control.getAttribute('aria-pressed') !== next) control.setAttribute('aria-pressed', next);
     }
+  }
+  document.addEventListener('selectionchange', () => {
+    if (!selectionFrame) selectionFrame = requestAnimationFrame(updateToolbarState);
   }, { signal: abort.signal });
+  abort.signal.addEventListener('abort', () => { if (selectionFrame) cancelAnimationFrame(selectionFrame); }, { once: true });
 
   function showPreviews() {
     for (const image of surface.querySelectorAll('img[data-edit-source]')) {

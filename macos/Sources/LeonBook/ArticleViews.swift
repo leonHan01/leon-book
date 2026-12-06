@@ -129,7 +129,7 @@ struct ArticleReaderView: View {
                         }
                     }
                 } else {
-                    EmptyState(title: "选择一篇文章", message: "从左侧打开文章，或创建一篇新笔记。", actionTitle: "新文章") { model.newArticle() }
+                    EmptyState(title: "选择一篇文章", message: "从文章库选择要阅读的文章。", actionTitle: "前往全部文章", action: model.showAllArticles)
                 }
             }
         }
@@ -222,7 +222,7 @@ struct ArticleReaderView: View {
                 MarkdownArticleBody(
                     document: document,
                     store: model.store,
-                    articleLinks: model.articles,
+                    articleLinkCollection: model.articleLinkCollection,
                     sourceRelativePath: article.sourceRelativePath,
                     rootArticleSlug: article.slug,
                     onOpenArticle: model.openArticleLink,
@@ -379,6 +379,7 @@ struct ArticleReaderView: View {
                     Button("移入回收站", nativeIcon: "trash", role: .destructive) {
                         Task { await model.deleteSelected() }
                     }
+                    .disabled(model.isMarkdownSourceReadOnly || model.isBackingUp)
                 } label: {
                     Label {
                         Text("页面操作")
@@ -399,6 +400,7 @@ struct ArticleReaderView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
                     .font(.system(size: 12, weight: .medium))
+                    .disabled(model.isMarkdownSourceReadOnly || model.isSaving || model.isUploadingMedia || model.isBackingUp)
             }
         }
         .buttonStyle(.borderless)
@@ -453,20 +455,26 @@ private struct ArticleTabBar: View {
 
             Divider().frame(height: 22)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 6) {
-                    ForEach(model.articleTabs) { tab in
-                        ArticleTabItem(
-                            tab: tab,
-                            title: model.articleTabTitle(for: tab),
-                            isActive: tab.id == model.activeArticleTabID,
-                            onActivate: { model.activateArticleTab(tab.id) },
-                            onTogglePin: { model.toggleArticleTabPin(tab.id) },
-                            onClose: { model.closeArticleTab(tab.id) }
-                        )
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(model.articleTabs) { tab in
+                            ArticleTabItem(
+                                tab: tab,
+                                title: model.articleTabTitle(for: tab),
+                                isActive: tab.id == model.activeArticleTabID,
+                                onActivate: { model.activateArticleTab(tab.id) },
+                                onTogglePin: { model.toggleArticleTabPin(tab.id) },
+                                onClose: { model.closeArticleTab(tab.id) }
+                            )
+                            .id(tab.id)
+                        }
                     }
+                    .padding(.vertical, 5)
                 }
-                .padding(.vertical, 5)
+                .task(id: model.activeArticleTabID) {
+                    if let id = model.activeArticleTabID { proxy.scrollTo(id) }
+                }
             }
             .frame(height: 38)
 
@@ -525,6 +533,7 @@ private struct ArticleTabItem: View {
                 }
                 .buttonStyle(.plain)
                 .help("关闭标签页")
+                .accessibilityLabel(NativeLocalization.text("关闭标签页“\(title)”"))
             }
         }
         .font(.caption)
@@ -682,6 +691,7 @@ private struct ArticleInspectorView: View {
                 }
 
                 if model.isKnowledgeGraphModuleEnabled {
+                    let localGraph = self.localGraph
                     ArticleInspectorSection(
                         title: "局部关系图",
                         systemImage: "point.3.connected.trianglepath.dotted",
@@ -751,6 +761,7 @@ private struct ArticleCommentsSidebar: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(24)
             } else {
+                let commentsByID = self.commentsByID
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(model.articleComments) { comment in
@@ -1699,10 +1710,30 @@ struct MarkdownArticleBody: View {
     }
 
     init(
+        document: NativeMarkdownArticleDocument,
+        store: LocalBlogStore,
+        articleLinkCollection: NativeArticleLinkCollection,
+        sourceRelativePath: String? = nil,
+        rootArticleSlug: String? = nil,
+        embeddedSlugs: Set<String> = [],
+        onOpenArticle: @escaping (NativeArticleLinkDestination) -> Void = { _ in },
+        onToggleTask: ((Int, Bool) -> Void)? = nil
+    ) {
+        self.document = document
+        self.store = store
+        self.sourceRelativePath = sourceRelativePath
+        articleLinks = articleLinkCollection
+        self.onOpenArticle = onOpenArticle
+        self.onToggleTask = onToggleTask
+        self.embeddedSlugs = rootArticleSlug.map { embeddedSlugs.union([$0]) } ?? embeddedSlugs
+    }
+
+    init(
         body: String,
         store: LocalBlogStore,
         articleLinkCollection: NativeArticleLinkCollection,
         sourceRelativePath: String? = nil,
+        rootArticleSlug: String? = nil,
         embeddedSlugs: Set<String> = [],
         onOpenArticle: @escaping (NativeArticleLinkDestination) -> Void = { _ in },
         onToggleTask: ((Int, Bool) -> Void)? = nil
@@ -1713,7 +1744,7 @@ struct MarkdownArticleBody: View {
         articleLinks = articleLinkCollection
         self.onOpenArticle = onOpenArticle
         self.onToggleTask = onToggleTask
-        self.embeddedSlugs = embeddedSlugs
+        self.embeddedSlugs = rootArticleSlug.map { embeddedSlugs.union([$0]) } ?? embeddedSlugs
     }
 
     var body: some View {

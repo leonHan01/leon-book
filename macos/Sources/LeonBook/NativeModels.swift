@@ -5,7 +5,11 @@ import LeonBookSearchModule
 
 public enum NativeWritingMetrics {
     public static func characterCount(of body: String) -> Int {
-        NativeBlockHierarchyMetadata.removingMarkers(from: RichArticleDocument.plainText(body))
+        characterCount(ofPlainText: RichArticleDocument.plainText(body))
+    }
+
+    static func characterCount(ofPlainText plainText: String) -> Int {
+        NativeBlockHierarchyMetadata.removingMarkers(from: plainText)
             .trimmingCharacters(in: .whitespacesAndNewlines).count
     }
 }

@@ -1866,6 +1866,34 @@ final class AppInteractionTests {
                        "finishing an older save must not claim that the newer text has been saved")
     }
 
+    func testArticleCardDropUsesOriginatingLibrary() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        let otherModel = makeModel(root: root.appendingPathComponent("another-workspace"))
+        let summary = try await model.store.saveArticle(article(slug: "shared", status: .draft, expectedUpdatedAt: nil, body: "Body")).summary
+        let drag = NativeArticleCardDrag(origin: model.articleLibraryLocation, slug: summary.slug)
+        let otherDrag = NativeArticleCardDrag(origin: otherModel.articleLibraryLocation, slug: summary.slug)
+        XCTAssertEqual(NativeArticleCardDrag.articles(for: [drag], in: [summary], model: model), [summary])
+        XCTAssertTrue(NativeArticleCardDrag.articles(for: [drag, otherDrag], in: [summary], model: model).isEmpty)
+        model.markdownSourceDirectoryPath = root.appendingPathComponent("another-source").path
+        XCTAssertTrue(NativeArticleCardDrag.articles(for: [drag], in: [summary], model: model).isEmpty)
+    }
+
+    func testReloadRefreshesArticleWithoutLeavingCurrentPage() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        let saved = try await model.store.saveArticle(article(slug: "open", status: .draft, expectedUpdatedAt: nil, body: "First", title: "First"))
+        try await model.displayArticle(saved.summary, disposition: .currentTab, recordsPageView: false)
+        model.showAllArticles()
+        _ = try await model.store.saveArticle(article(slug: saved.slug, status: .draft, expectedUpdatedAt: saved.updatedAt, body: "Updated", title: "Updated"))
+        try await model.reload()
+        XCTAssertEqual(model.section, .articles)
+        XCTAssertEqual(model.selectedArticle?.title, "Updated")
+        await model.articleAncillaryLoadTask?.value
+    }
+
     func testSearchChangesHideOldResultsAndIgnorePendingOpen() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1888,6 +1916,16 @@ final class AppInteractionTests {
         await model.globalSearchTask?.value
         XCTAssertEqual(model.globalSearchResults.map(\.documentID), ["beta"])
         XCTAssertFalse(model.isSearchingGlobally)
+
+        model.storageReady = true
+        model.presentQuickSwitcher()
+        model.updateGlobalSearch("alpha", articlesOnly: true, debounce: false)
+        await model.globalSearchTask?.value
+        XCTAssertEqual(model.globalSearchResults.map(\.documentID), ["alpha"])
+        model.presentGlobalSearch()
+        await model.globalSearchTask?.value
+        XCTAssertEqual(model.globalSearchText, "beta", "Quick Open must preserve the full-text search query")
+        XCTAssertEqual(model.globalSearchResults.map(\.documentID), ["beta"])
     }
 
     func testQuestionReloadPreservesNewerSelectionAndDraft() async throws {
@@ -1941,6 +1979,59 @@ final class AppInteractionTests {
         XCTAssertEqual(model.questions.map(\.id), [second.id], "the list must still apply the current search filter")
         XCTAssertEqual(model.selectedQuestion?.id, first.id)
         XCTAssertEqual(model.questionAnswerDraft.body, "还没发布的回答", "filtering the list must not silently discard an answer")
+    }
+
+    func testQuestionAnswerKeepsEditsTypedDuringPublish() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        let question = try await model.store.saveQuestion(title: "Question?", body: "", tags: [])
+        try await model.reloadQuestionList(selecting: question.id)
+        model.questionAnswerDraft.body = "Original"
+        let (publish, unblock) = await beginBlockedRequest(model) {
+            XCTAssertTrue(await model.publishQuestionAnswer())
+        }
+        model.questionAnswerDraft.body = "Original with another thought"
+        await unblock()
+        try await publish.value
+        XCTAssertEqual(model.questionAnswers.first?.body, "Original")
+        XCTAssertEqual(model.questionAnswerDraft.body, "Original with another thought")
+        XCTAssertEqual(model.editingQuestionAnswerID, model.questionAnswers.first?.id)
+        XCTAssertTrue(await model.publishQuestionAnswer())
+        XCTAssertEqual(model.questionAnswers.map(\.body), ["Original with another thought"])
+    }
+
+    func testMomentPublishKeepsNewTypingAndReopensTheSameEditor() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        model.backupDirectoryPath = ""
+        model.momentDraft.text = "Submitted"
+        model.publishMoment()
+        model.momentDraft.text = "Additional edits"
+        for _ in 0..<200 where model.isPublishingMoment {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let saved = try await model.store.listMoments()
+        XCTAssertEqual(saved.map(\.text), ["Submitted"])
+        guard let moment = saved.first else { return }
+        XCTAssertEqual(model.editingMomentID, moment.id)
+        XCTAssertNotNil(model.momentComposer.saveMessage)
+        var focused = false
+        let subscription = model.momentComposer.focusRequested.sink { focused = true }
+        model.beginEditingMoment(moment)
+        withExtendedLifetime(subscription) { XCTAssertTrue(focused) }
+        XCTAssertEqual(model.momentDraft.text, "Additional edits")
+        model.publishMoment()
+        for _ in 0..<200 where model.isPublishingMoment {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(try await model.store.listMoments().map(\.text), ["Additional edits"])
+        XCTAssertNil(model.editingMomentID)
+        XCTAssertTrue(model.momentDraft.isEmpty)
+        XCTAssertNotNil(model.momentComposer.saveMessage)
+        model.momentDraft.text = "Another moment"
+        XCTAssertNil(model.momentComposer.saveMessage)
     }
 }
 
@@ -7113,6 +7204,7 @@ struct LeonBookUnitTests {
             ("WorkspaceNavigationTests.testLightweightTabsMountImmediatelyAndRetainStateAcrossSwitches", { try await WorkspaceNavigationTests().testLightweightTabsMountImmediatelyAndRetainStateAcrossSwitches() }),
             ("WorkspaceNavigationTests.testIsolatedSubStoresDoNotBroadcastAppModelChanges", { try await WorkspaceNavigationTests().testIsolatedSubStoresDoNotBroadcastAppModelChanges() }),
             ("WorkspaceNavigationTests.testAncillaryDomainsLoadLazilyOnTabSwitch", { try await WorkspaceNavigationTests().testAncillaryDomainsLoadLazilyOnTabSwitch() }),
+            ("WorkspaceNavigationTests.testDashboardStartupDefersArticleDirectoryAndGraph", { try await WorkspaceNavigationTests().testDashboardStartupDefersArticleDirectoryAndGraph() }),
             ("WorkspaceNavigationTests.testFirstDashboardTodoModuleLoadsExistingTodos", { try await WorkspaceNavigationTests().testFirstDashboardTodoModuleLoadsExistingTodos() }),
             ("WorkspaceNavigationTests.testDashboardAudioIsReleasedWhenLeavingDashboard", { try await WorkspaceNavigationTests().testDashboardAudioIsReleasedWhenLeavingDashboard() }),
             ("WorkspaceNavigationTests.testFirstMomentSearchKeepsOlderImageResult", { try await WorkspaceNavigationTests().testFirstMomentSearchKeepsOlderImageResult() }),
@@ -7244,10 +7336,14 @@ struct LeonBookUnitTests {
             ("AppInteractionTests.testEditorRecoveryRestoresAnUntouchedStartupDraft", { try await AppInteractionTests().testEditorRecoveryRestoresAnUntouchedStartupDraft() }),
             ("AppInteractionTests.testEditorRecoveryIncludesMetadataOnlyDrafts", { try await AppInteractionTests().testEditorRecoveryIncludesMetadataOnlyDrafts() }),
             ("AppInteractionTests.testEditorRecoveryPendingAutosaveKeepsNewerSaveStatus", { try await AppInteractionTests().testEditorRecoveryPendingAutosaveKeepsNewerSaveStatus() }),
+            ("AppInteractionTests.testArticleCardDropUsesOriginatingLibrary", { try await AppInteractionTests().testArticleCardDropUsesOriginatingLibrary() }),
+            ("AppInteractionTests.testReloadRefreshesArticleWithoutLeavingCurrentPage", { try await AppInteractionTests().testReloadRefreshesArticleWithoutLeavingCurrentPage() }),
             ("AppInteractionTests.testSearchChangesHideOldResultsAndIgnorePendingOpen", { try await AppInteractionTests().testSearchChangesHideOldResultsAndIgnorePendingOpen() }),
             ("AppInteractionTests.testQuestionReloadPreservesNewerSelectionAndDraft", { try await AppInteractionTests().testQuestionReloadPreservesNewerSelectionAndDraft() }),
             ("AppInteractionTests.testObsoleteQuestionReloadDoesNotPublishItsResults", { try await AppInteractionTests().testObsoleteQuestionReloadDoesNotPublishItsResults() }),
             ("AppInteractionTests.testQuestionFilteringKeepsAnUnpublishedAnswer", { try await AppInteractionTests().testQuestionFilteringKeepsAnUnpublishedAnswer() }),
+            ("AppInteractionTests.testQuestionAnswerKeepsEditsTypedDuringPublish", { try await AppInteractionTests().testQuestionAnswerKeepsEditsTypedDuringPublish() }),
+            ("AppInteractionTests.testMomentPublishKeepsNewTypingAndReopensTheSameEditor", { try await AppInteractionTests().testMomentPublishKeepsNewTypingAndReopensTheSameEditor() }),
             ("EditorFocusTests.testBlockEditingUsesIndependentFullWidthRows", { await EditorFocusTests().testBlockEditingUsesIndependentFullWidthRows() }),
             ("EditorFocusTests.testBlockParagraphPasteReplacesSelectionAndSupportsUndo", { await EditorFocusTests().testBlockParagraphPasteReplacesSelectionAndSupportsUndo() }),
             ("EditorFocusTests.testBlockParagraphSoftReturnSurvivesReopening", { await EditorFocusTests().testBlockParagraphSoftReturnSurvivesReopening() }),

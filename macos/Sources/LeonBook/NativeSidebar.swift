@@ -29,13 +29,11 @@ struct NativeSidebar: View {
                 .font(.system(size: 13))
                 .labelStyle(NativeSidebarLabelStyle())
                 .scrollContentBackground(.hidden)
-                .onAppear { revealSelectedArticle(model.selectedSlug, proxy: proxy) }
-                .onChange(of: section) { _ in revealSelectedArticle(model.selectedSlug, proxy: proxy) }
-                .onChange(of: model.selectedSlug) { revealSelectedArticle($0, proxy: proxy) }
+                .onAppear { revealResource(navigationResourceID, proxy: proxy) }
+                .onChange(of: navigationResourceID) { revealResource($0, proxy: proxy) }
                 .onChange(of: model.workspaceResources) { _ in
-                    let liveIDs = Set(model.workspaceResourceItems.map(\.id))
-                    selectedWorkspaceResourceIDs.formIntersection(liveIDs)
-                    revealSelectedArticle(model.selectedSlug, proxy: proxy)
+                    selectedWorkspaceResourceIDs = selectedWorkspaceResourceIDs.filter { model.workspaceResource(id: $0) != nil }
+                    expandedWorkspaceFolderIDs = expandedWorkspaceFolderIDs.filter { model.workspaceResource(id: $0) != nil }
                 }
             }
 
@@ -99,12 +97,27 @@ struct NativeSidebar: View {
         }
     }
 
-    private func revealSelectedArticle(_ slug: String?, proxy: ScrollViewProxy) {
-        guard section.showsArticleDirectory else { return }
-        guard let slug, let resourceID = model.workspaceResourceID(articleSlug: slug) else { return }
+    private var navigationResourceID: String? {
+        switch section {
+        case .articles:
+            guard let path = model.selectedArticleFolderPath else { return nil }
+            return model.workspaceResource(id: NativeWorkspaceResourceTree.folderID(for: path))?.id
+        case .reader, .editor:
+            return model.selectedSlug.flatMap { model.workspaceResourceID(articleSlug: $0) }
+        default:
+            return nil
+        }
+    }
+
+    private func revealResource(_ resourceID: String?, proxy: ScrollViewProxy) {
+        guard let resourceID else {
+            selectedWorkspaceResourceIDs = []
+            return
+        }
         expandedWorkspaceFolderIDs.formUnion(model.workspaceResourceAncestorIDs(resourceID: resourceID))
         selectedWorkspaceResourceIDs = [resourceID]
         DispatchQueue.main.async {
+            guard selectedWorkspaceResourceIDs == [resourceID] else { return }
             withAnimation(.easeOut(duration: 0.18)) {
                 proxy.scrollTo(resourceID, anchor: .center)
             }
@@ -179,6 +192,7 @@ struct NativeWorkspaceHeader: View {
             .buttonStyle(NativeChromeIconButtonStyle())
             .help("搜索")
             .accessibilityLabel("搜索")
+            .disabled(!model.isSearchModuleEnabled || !model.storageReady)
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)

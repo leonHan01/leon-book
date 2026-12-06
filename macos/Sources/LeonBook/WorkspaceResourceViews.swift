@@ -14,7 +14,10 @@ struct NativeWorkspaceResourceSection: View {
     var body: some View {
         let directory = model.workspaceArticleDirectory
         Section {
-            if directory.isEmpty {
+            if directory.isEmpty, model.loadingOperations.contains(.resources) {
+                NativeLoadingStatus(title: NativeLoadingOperations.Kind.resources.title)
+                    .padding(.vertical, 4)
+            } else if directory.isEmpty {
                 Text("还没有文章。请新建目录，或在“未分类”目录中开始写作。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -157,8 +160,9 @@ private struct NativeWorkspaceResourceBranch: View {
                 .background(rowBackground(resource), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedResourceIDs.contains(resource.id) ? .isSelected : [])
 
-            if hoveredResourceID == resource.id && resource.canContainPages {
+            if resource.canContainPages && (hoveredResourceID == resource.id || selectedResourceIDs == [resource.id]) {
                 Button {
                     model.newArticle(inFolder: resource.pageContainerPath)
                 } label: {
@@ -167,6 +171,7 @@ private struct NativeWorkspaceResourceBranch: View {
                 }
                 .buttonStyle(.plain)
                 .help("在此目录新建文章")
+                .accessibilityLabel("在此目录新建文章")
                 .disabled(model.isMarkdownSourceReadOnly)
             }
         }
@@ -181,11 +186,9 @@ private struct NativeWorkspaceResourceBranch: View {
             let ids = selectedResourceIDs.contains(resource.id)
                 ? Array(selectedResourceIDs)
                 : [resource.id]
-            return NSItemProvider(
-                object: NativeWorkspaceResourceDragPayload.encode(ids) as NSString
-            )
+            return NativeWorkspaceResourceDragPayload(origin: model.articleLibraryLocation, ids: ids).provider
         }
-        .onDrop(of: [UTType.fileURL.identifier, UTType.utf8PlainText.identifier],
+        .onDrop(of: [UTType.fileURL.identifier, NativeWorkspaceResourceDragPayload.type.identifier],
                 isTargeted: dropTargetBinding(for: resource)) { providers in
             guard !model.isMarkdownSourceReadOnly else { return false }
             return acceptResourceDrop(providers, destinationFolder: NativeWorkspaceResourceDropTarget.folderPath(for: resource))
@@ -217,11 +220,13 @@ private struct NativeWorkspaceResourceBranch: View {
 
         if resources.count == 1, resource.canMutateSource {
             Button("重命名…") { model.promptToRenameWorkspaceResource(resource) }
+                .disabled(model.isMarkdownSourceReadOnly)
         }
         if resources.contains(where: { $0.canMutateSource }) {
             Button(LocalizedStringKey(resources.count > 1 ? "移动所选项目…" : "移动…")) {
                 model.promptToMoveWorkspaceResources(resources)
             }
+            .disabled(model.isMarkdownSourceReadOnly)
         }
         Button("在 Finder 中显示") { model.revealWorkspaceResourceInFinder(resource) }
             .disabled(resource.absolutePath.isEmpty)
@@ -230,6 +235,7 @@ private struct NativeWorkspaceResourceBranch: View {
             Button(LocalizedStringKey(resources.count > 1 ? "将所选项目移到废纸篓" : "移到废纸篓"), role: .destructive) {
                 model.promptToTrashWorkspaceResources(resources)
             }
+            .disabled(model.isMarkdownSourceReadOnly)
         }
     }
 
@@ -307,6 +313,7 @@ private struct NativeWorkspaceResourceBranch: View {
         _ providers: [NSItemProvider],
         destinationFolder: String
     ) -> Bool {
+        let generation = model.workspaceGeneration
         let files = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         if !files.isEmpty {
             guard files.count == 1 else {
@@ -320,6 +327,7 @@ private struct NativeWorkspaceResourceBranch: View {
                     else if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
                     else { url = nil }
                     DispatchQueue.main.async {
+                        guard model.workspaceGeneration == generation else { return }
                         guard let url else {
                             model.errorMessage = error?.localizedDescription ?? NativeLocalization.text("无法读取拖入的文件。")
                             return
@@ -330,14 +338,13 @@ private struct NativeWorkspaceResourceBranch: View {
             }
             return true
         }
-        guard let provider = providers.first(where: {
-            $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
-        }) else { return false }
-        provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let payload = object as? String,
-                  let ids = NativeWorkspaceResourceDragPayload.decode(payload) else { return }
+        let type = NativeWorkspaceResourceDragPayload.type.identifier
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(type) }) else { return false }
+        provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+            guard let data, let payload = try? JSONDecoder().decode(NativeWorkspaceResourceDragPayload.self, from: data) else { return }
             DispatchQueue.main.async {
-                let resources = model.workspaceResources(ids: Set(ids))
+                guard model.workspaceGeneration == generation, model.acceptsArticleDrop(from: payload.origin) else { return }
+                let resources = model.workspaceResources(ids: Set(payload.ids))
                 model.moveWorkspaceResources(resources, toFolder: destinationFolder)
             }
         }
@@ -348,9 +355,6 @@ private struct NativeWorkspaceResourceBranch: View {
         if selectedResourceIDs.contains(resource.id) {
             return appPalette.selection
         }
-        if resource.articleSlug == model.selectedSlug {
-            return appPalette.selection
-        }
         return hoveredResourceID == resource.id ? appPalette.surfaceSecondary : .clear
     }
 
@@ -359,7 +363,7 @@ private struct NativeWorkspaceResourceBranch: View {
         case .folder:
             return appPalette.textSecondary
         case .article:
-            return resource.articleSlug == model.selectedSlug ? appPalette.deepBlue : appPalette.textPrimary
+            return selectedResourceIDs.contains(resource.id) ? appPalette.deepBlue : appPalette.textPrimary
         case .attachment:
             return .secondary
         }
@@ -374,19 +378,18 @@ private struct NativeWorkspaceResourceBranch: View {
     }
 }
 
-private enum NativeWorkspaceResourceDragPayload {
-    private static let prefix = "leonbook-workspace-resource:"
+private struct NativeWorkspaceResourceDragPayload: Codable {
+    static let type = UTType(exportedAs: "com.leonbook.workspace-resources", conformingTo: .data)
+    let origin: NativeArticleLibraryLocation
+    let ids: [String]
 
-    static func encode(_ ids: [String]) -> String {
-        guard let data = try? JSONEncoder().encode(ids) else { return prefix }
-        return prefix + data.base64EncodedString()
-    }
-
-    static func decode(_ payload: String) -> [String]? {
-        guard payload.hasPrefix(prefix),
-              let data = Data(base64Encoded: String(payload.dropFirst(prefix.count))) else {
+    var provider: NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: Self.type.identifier, visibility: .ownProcess) { completion in
+            do { completion(try JSONEncoder().encode(self), nil) }
+            catch { completion(nil, error) }
             return nil
         }
-        return try? JSONDecoder().decode([String].self, from: data)
+        return provider
     }
 }

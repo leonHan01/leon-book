@@ -91,6 +91,7 @@ struct AIReadingSettingsPanel: View {
     @State private var key = ""
     @State private var status: String?
     @State private var failed = false
+    @State private var confirmsKeyRemoval = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -112,13 +113,19 @@ struct AIReadingSettingsPanel: View {
                         status = NativeLocalization.text("AI 设置已保存。")
                     } catch { failed = true; status = error.localizedDescription }
                 }
-                Button("移除当前密钥", role: .destructive) {
-                    do {
-                        try account.forgetKey(for: config.provider)
-                        key = ""; failed = false
-                        status = NativeLocalization.text("当前服务的密钥已移除。")
-                    } catch { failed = true; status = error.localizedDescription }
-                }
+                Button("移除当前密钥", role: .destructive) { confirmsKeyRemoval = true }
+                    .confirmationDialog("移除当前密钥？", isPresented: $confirmsKeyRemoval) {
+                        Button("移除当前密钥", role: .destructive) {
+                            do {
+                                try account.forgetKey(for: config.provider)
+                                key = ""; failed = false
+                                status = NativeLocalization.text("当前服务的密钥已移除。")
+                            } catch { failed = true; status = error.localizedDescription }
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text(NativeLocalization.text("下次使用 \(config.provider.title) 时需要重新输入 API Key。"))
+                    }
             }
             if let status { Text(status).font(.caption).foregroundStyle(failed ? Color.red : .secondary).textSelection(.enabled) }
         }
@@ -135,7 +142,7 @@ private struct AIReadingExport: Identifiable {
 
 struct AIReadingChatView: View {
     @Environment(\.nativeAppPalette) private var palette
-    @ObservedObject var model: NativeAppModel
+    let model: NativeAppModel
     let context: AIReadingContext
     @StateObject private var chat: AIReadingChat
     @State private var showsSettings = false
@@ -144,6 +151,10 @@ struct AIReadingChatView: View {
     @State private var isExporting = false
     @State private var saveStatus: String?
     @State private var modelPickerRevision = 0
+    @State private var copiedMessageID: String?
+
+    private var transcriptID: String { "all:" + (chat.messages.last?.id ?? "") }
+    private var transcriptSaved: Bool { chat.exportedIDs.contains(transcriptID) }
 
     init(model: NativeAppModel, context: AIReadingContext) {
         self.model = model; self.context = context
@@ -160,6 +171,11 @@ struct AIReadingChatView: View {
         }
         .background(palette.sidebar)
         .task { await chat.load() }
+        .task(id: copiedMessageID) {
+            guard copiedMessageID != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            copiedMessageID = nil
+        }
         .onDisappear { chat.stop() }
         .onChange(of: chat.configuration) { value in try? chat.account.saveConfiguration(value) }
         .sheet(isPresented: $showsSettings, onDismiss: {
@@ -195,9 +211,9 @@ struct AIReadingChatView: View {
                     .buttonStyle(.borderless).help("AI 阅读设置").disabled(chat.isSending)
                 Menu {
                     Button(LocalizedStringKey(context.exportTitle)) {
-                        export(AIReadingMessage.transcript(chat.messages), id: "all:" + (chat.messages.last?.id ?? ""))
+                        export(AIReadingMessage.transcript(chat.messages), id: transcriptID)
                     }
-                    .disabled(chat.messages.isEmpty || chat.isSending || isExporting)
+                    .disabled(chat.messages.isEmpty || chat.isSending || isExporting || transcriptSaved)
                     Button("清空聊天", role: .destructive) { confirmsClear = true }
                         .disabled(chat.messages.isEmpty || chat.isSending || chat.isLoading || isExporting)
                 } label: { NativeIcon.image("ellipsis", size: 14) }
@@ -214,13 +230,13 @@ struct AIReadingChatView: View {
             Label(context.title, nativeIcon: context.kind == .article ? "doc.text" : "questionmark.bubble", iconSize: 11)
                 .font(.caption).foregroundStyle(.secondary).lineLimit(2).help(context.title)
             Button {
-                export(AIReadingMessage.transcript(chat.messages), id: "all:" + (chat.messages.last?.id ?? ""))
+                export(AIReadingMessage.transcript(chat.messages), id: transcriptID)
             } label: {
-                Label("转存整段聊天", nativeIcon: "text.badge.plus", iconSize: 12)
+                Label(LocalizedStringKey(transcriptSaved ? "整段聊天已转存" : "转存整段聊天"),
+                      nativeIcon: transcriptSaved ? "checkmark" : "text.badge.plus", iconSize: 12)
             }
             .font(.caption).buttonStyle(.borderless)
-            .disabled(chat.messages.isEmpty || chat.isSending || isExporting
-                      || chat.exportedIDs.contains("all:" + (chat.messages.last?.id ?? "")))
+            .disabled(chat.messages.isEmpty || chat.isSending || isExporting || transcriptSaved)
         }
         .padding(12)
     }
@@ -272,9 +288,17 @@ struct AIReadingChatView: View {
                 if !message.isComplete { Text("回复未完成").font(.caption2).foregroundStyle(.secondary) }
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(message.content, forType: .string)
-                } label: { NativeIcon.image("doc.on.doc", size: 11) }
-                .buttonStyle(.borderless).help("复制")
+                    if NSPasteboard.general.setString(message.content, forType: .string) {
+                        copiedMessageID = message.id
+                    }
+                } label: {
+                    if copiedMessageID == message.id {
+                        Label("已复制", nativeIcon: "checkmark", iconSize: 11).font(.caption2)
+                    } else {
+                        NativeIcon.image("doc.on.doc", size: 11)
+                    }
+                }
+                .buttonStyle(.borderless).help("复制消息").accessibilityLabel("复制消息")
             }
             Text(LocalizedStringKey(message.content)).font(.callout).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -43,11 +43,15 @@ final class NativeArticleGraphPageState: ObservableObject {
         zoom = max(0.5, ((zoom - 0.1) * 10).rounded() / 10)
     }
 
-    func resetView() {
+    func resetFilters() {
         searchText = ""
         statusFilter = .all
         includesOrphans = true
         nodeLimit = 100
+    }
+
+    func resetView() {
+        resetFilters()
         zoom = 1
         nodePositions = [:]
         pathStartText = ""

@@ -6,22 +6,40 @@ import WebKit
 struct InfiniteCanvasView: View {
     @ObservedObject var model: NativeAppModel
     @State private var isLoading = true
+    @State private var loadingError: String?
+    @State private var reloadRequest = 0
 
     var body: some View {
         let workspacePath = model.dataDirectoryPath
-        InfiniteCanvasWebView(store: model.store, onSave: { model.scheduleBackup() }, onReady: {
+        InfiniteCanvasWebView(store: model.store, reloadRequest: reloadRequest, onSave: { model.scheduleBackup() }, onReady: {
             guard model.dataDirectoryPath == workspacePath else { return }
+            isLoading = false
+        }, onLoadFailure: { message in
+            guard model.dataDirectoryPath == workspacePath else { return }
+            loadingError = message
             isLoading = false
         }) { slug in
             model.openArticleLink(slug, disposition: .currentTab)
         }
         .id(workspacePath)
         .overlay {
-            if isLoading {
+            if let loadingError {
+                VStack(spacing: 12) {
+                    Text("画布加载失败").font(.headline)
+                    Text(loadingError).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Button("重新加载") {
+                        self.loadingError = nil
+                        isLoading = true
+                        reloadRequest += 1
+                    }
+                }
+                .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.regularMaterial)
+            } else if isLoading {
                 NativeNavigationLoadingView(section: .canvas, sidebarWidth: nil, isActive: true)
             }
         }
-        .onChange(of: workspacePath) { _ in isLoading = true }
+        .onChange(of: workspacePath) { _ in loadingError = nil; isLoading = true }
     }
 }
 
@@ -93,28 +111,39 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
     private var language: NativeAppLanguage { locale.identifier.hasPrefix("en") ? .english : .simplifiedChinese }
 
     let store: LocalBlogStore
+    var reloadRequest = 0
     var onSave: () -> Void = {}
     var onReady: () -> Void = {}
+    var onLoadFailure: (String) -> Void = { _ in }
     var onOpenArticle: (String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(store: store, onSave: onSave, onReady: onReady, onOpenArticle: onOpenArticle) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(store: store, onSave: onSave, onReady: onReady, onLoadFailure: onLoadFailure, onOpenArticle: onOpenArticle)
+    }
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         NativeWebLocalization.install(on: configuration, language: language)
         context.coordinator.language = language
         configuration.websiteDataStore = .nonPersistent()
-        configuration.setURLSchemeHandler(InfiniteCanvasResources(store: store), forURLScheme: "leoncanvas")
+        let resources = InfiniteCanvasResources(store: store)
+        context.coordinator.resources = resources
+        configuration.setURLSchemeHandler(resources, forURLScheme: "leoncanvas")
         configuration.userContentController.add(context.coordinator, name: "canvas")
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
         context.coordinator.webView = view
         context.coordinator.palette = appPalette
-        view.load(URLRequest(url: URL(string: "leoncanvas://app/InfiniteCanvas.html")!))
+        context.coordinator.reloadRequest = reloadRequest
+        view.load(URLRequest(url: Coordinator.pageURL))
         return view
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
+        if context.coordinator.reloadRequest != reloadRequest {
+            context.coordinator.reloadRequest = reloadRequest
+            context.coordinator.retryLoading()
+        }
         if context.coordinator.language != language {
             context.coordinator.language = language
             if context.coordinator.isReady { NativeWebLocalization.apply(language, to: view) }
@@ -128,6 +157,8 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
         // Every committed interaction has already reached the writer, which finishes
         // independently of the view. Do not cancel pending disk writes on navigation.
         coordinator.webView = nil
+        coordinator.resources?.cancelAll()
+        coordinator.resources = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "canvas")
         view.navigationDelegate = nil
         view.stopLoading()
@@ -135,22 +166,62 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        static let pageURL = URL(string: "leoncanvas://app/InfiniteCanvas.html")!
         let store: LocalBlogStore
         let onSave: () -> Void
         let onReady: () -> Void
+        let onLoadFailure: (String) -> Void
         let onOpenArticle: (String) -> Void
+        var resources: InfiniteCanvasResources?
         weak var webView: WKWebView?
         var writer: InfiniteCanvasWriter?
         private var generation = 0
         var palette = NativeAppPalette(theme: .classic, colorScheme: .light)
         var isReady = false
+        var reloadRequest = 0
         var language = NativeLocalization.currentLanguage
 
-        init(store: LocalBlogStore, onSave: @escaping () -> Void = {}, onReady: @escaping () -> Void = {}, onOpenArticle: @escaping (String) -> Void) {
+        init(store: LocalBlogStore, onSave: @escaping () -> Void = {}, onReady: @escaping () -> Void = {},
+             onLoadFailure: @escaping (String) -> Void = { _ in }, onOpenArticle: @escaping (String) -> Void) {
             self.store = store
             self.onSave = onSave
             self.onReady = onReady
+            self.onLoadFailure = onLoadFailure
             self.onOpenArticle = onOpenArticle
+        }
+
+        func retryLoading() {
+            Task {
+                do {
+                    if let writer, let pending = writer.pending, writer.failure != nil { writer.enqueue(pending) }
+                    try await writer?.flush()
+                    guard let webView else { return }
+                    isReady = false
+                    webView.load(URLRequest(url: Self.pageURL))
+                } catch {
+                    if webView != nil { onLoadFailure(error.localizedDescription) }
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as? URLError)?.code != .cancelled { onLoadFailure(error.localizedDescription) }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if (error as? URLError)?.code != .cancelled { onLoadFailure(error.localizedDescription) }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onLoadFailure(NativeLocalization.text("画布进程已退出。请重新加载画布。"))
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !isReady else { return }
+            webView.evaluateJavaScript("Boolean(window.LeonCanvas)") { [weak self] result, _ in
+                guard let self, self.webView != nil, !self.isReady, result as? Bool != true else { return }
+                self.onLoadFailure(NativeLocalization.text("无法加载画布组件，请重新加载。"))
+            }
         }
 
         func send(_ action: String, _ payload: [String: Any] = [:]) {
@@ -170,7 +241,7 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
             }
             Task {
                 do { try await handle(type, payload) }
-                catch { send("error", ["message": error.localizedDescription]) }
+                catch { send("error", ["message": error.localizedDescription, "canRetrySave": writer?.failure != nil]) }
             }
         }
 
@@ -297,7 +368,10 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
                 self.send("saved", ["id": snapshot.id, "title": snapshot.document.leonbook.title, "forked": forked, "pending": writer?.pending != nil])
                 if forked { Task { try? await self.catalog() } }
             }
-            writer.onError = { [weak self] error in self?.send("error", ["message": NativeLocalization.text("保存失败：\(error.localizedDescription)")]) }
+            writer.onError = { [weak self, weak writer] error in
+                guard let self, self.writer === writer else { return }
+                self.send("error", ["message": NativeLocalization.text("保存失败：\(error.localizedDescription)"), "canRetrySave": true])
+            }
             if let data = try? snapshot.document.encoded(), let raw = String(data: data, encoding: .utf8) {
                 send("load", ["id": snapshot.id, "document": raw])
             }
@@ -380,36 +454,23 @@ final class InfiniteCanvasResources: NSObject, WKURLSchemeHandler {
             defer { self?.tasks.removeValue(forKey: key) }
             do {
                 guard let file = await store.canvasResourceURL(path: path, source: source), !Task.isCancelled else { throw URLError(.fileDoesNotExist) }
-                let handle = try FileHandle(forReadingFrom: file)
-                defer { try? handle.close() }
-                let size = try handle.seekToEnd()
-                var start: UInt64 = 0, end = size
-                let range = task.request.value(forHTTPHeaderField: "Range")
-                if let range, range.hasPrefix("bytes=") {
-                    let parts = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-                    if parts.count == 2 {
-                        if parts[0].isEmpty, let suffix = UInt64(parts[1]) { start = size - min(size, suffix) }
-                        else { start = UInt64(parts[0]) ?? 0; end = min(size, (UInt64(parts[1]) ?? (size > 0 ? size - 1 : 0)) &+ 1) }
-                    }
-                }
-                guard start <= end, start < size || size == 0 else { throw URLError(.badServerResponse) }
-                try handle.seek(toOffset: start)
-                let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-                var headers = ["Content-Type": mime, "Content-Length": String(end - start), "Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*"]
-                if range != nil { headers["Content-Range"] = "bytes \(start)-\(end > 0 ? end - 1 : 0)/\(size)" }
-                task.didReceive(HTTPURLResponse(url: url, statusCode: range == nil ? 200 : 206, httpVersion: "HTTP/1.1", headerFields: headers)!)
-                var remaining = end - start
-                while remaining > 0 && !Task.isCancelled {
-                    let count = Int(min(remaining, 256 * 1024))
-                    let data = try await Task.detached(priority: .utility) { try handle.read(upToCount: count) ?? Data() }.value
-                    guard !Task.isCancelled else { return }
-                    guard !data.isEmpty else { throw URLError(.cannotDecodeContentData) }
-                    task.didReceive(data); remaining -= UInt64(data.count)
-                }
+                try await RichArticleMediaResponse.send(
+                    fileURL: file,
+                    request: task.request,
+                    extraHeaders: ["Access-Control-Allow-Origin": "*"],
+                    onResponse: { task.didReceive($0) },
+                    onData: { task.didReceive($0) }
+                )
                 if !Task.isCancelled { task.didFinish() }
             } catch { if !Task.isCancelled { task.didFailWithError(error) } }
         }
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { tasks.removeValue(forKey: ObjectIdentifier(task))?.cancel() }
+
+    func cancelAll() {
+        let active = Array(tasks.values)
+        tasks.removeAll()
+        for task in active { task.cancel() }
+    }
 }

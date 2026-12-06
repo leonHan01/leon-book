@@ -23,6 +23,12 @@ private struct NativeSearchResultsView: View {
     @State private var selection: String?
     @FocusState private var isSearchFocused: Bool
 
+    init(model: NativeAppModel, articlesOnly: Bool) {
+        self.model = model
+        self.articlesOnly = articlesOnly
+        _query = State(initialValue: articlesOnly ? "" : model.globalSearchText)
+    }
+
     private var title: String { articlesOnly ? "快速打开" : "全文搜索" }
     private var prompt: String {
         articlesOnly ? "输入文章标题、正文或属性…" : "搜索文章、属性、摘要、正文和微博…"
@@ -38,12 +44,13 @@ private struct NativeSearchResultsView: View {
                         .textFieldStyle(.plain)
                         .font(.title3)
                         .focused($isSearchFocused)
-                        .onSubmit { openSelection() }
                     if model.isSearchingGlobally {
                         ProgressView().controlSize(.small)
-                    } else if !query.isEmpty {
+                    }
+                    if !query.isEmpty {
                         Button {
                             query = ""
+                            isSearchFocused = true
                         } label: {
                             NativeIcon.image("xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -108,8 +115,11 @@ private struct NativeSearchResultsView: View {
                     }
                     .buttonStyle(.borderless)
                 }
-                Text("↩ 打开  ·  Esc 关闭")
-                    .foregroundStyle(.secondary)
+                Button("关闭") { model.searchPresentation = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("打开", action: openSelection)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.globalSearchResults.isEmpty || model.isSearchingGlobally)
             }
             .font(.caption)
             .padding(.horizontal, 16)
@@ -117,7 +127,6 @@ private struct NativeSearchResultsView: View {
         }
         .frame(width: 720, height: articlesOnly ? 470 : 570)
         .onAppear {
-            query = articlesOnly ? "" : model.globalSearchText
             selection = model.globalSearchResults.first?.id
             isSearchFocused = true
         }
@@ -136,7 +145,6 @@ private struct NativeSearchResultsView: View {
             default: break
             }
         }
-        .onExitCommand { model.searchPresentation = nil }
     }
 
     private func openSelection() {
@@ -258,6 +266,7 @@ private struct NativeCommandPaletteView: View {
     }
 
     var body: some View {
+        let matches = commands
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 NativeIcon.image("command", size: 18)
@@ -266,14 +275,23 @@ private struct NativeCommandPaletteView: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($isSearchFocused)
-                    .onSubmit { runSelection() }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        isSearchFocused = true
+                    } label: {
+                        NativeIcon.image("xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                }
             }
             .padding(14)
 
             Divider()
 
             List(selection: $selection) {
-                ForEach(commands) { command in
+                ForEach(matches) { command in
                     HStack(spacing: 12) {
                         NativeIcon.image(command.definition.systemImage)
                             .frame(width: 22)
@@ -318,12 +336,23 @@ private struct NativeCommandPaletteView: View {
                 }
             }
             .listStyle(.inset)
+            .overlay {
+                if matches.isEmpty {
+                    Text("没有匹配的命令")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             Divider()
             HStack {
                 Text("命令面板").fontWeight(.semibold)
                 Spacer()
-                Text("↩ 执行  ·  Esc 关闭").foregroundStyle(.secondary)
+                Button("关闭") { model.searchPresentation = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("执行", action: runSelection)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(matches.isEmpty)
             }
             .font(.caption)
             .padding(.horizontal, 16)
@@ -344,7 +373,6 @@ private struct NativeCommandPaletteView: View {
             default: break
             }
         }
-        .onExitCommand { model.searchPresentation = nil }
     }
 
     private func runSelection() {

@@ -455,15 +455,27 @@ private struct QuestionDetailView: View {
     }
 
     private func questionContent(_ question: NativeQuestion) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                questionHeader(question)
-                Divider()
-                answersSection
-                answerComposer
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    questionHeader(question) { revealAnswerEditor(proxy) }
+                    Divider()
+                    answersSection { answer in
+                        if model.beginEditingQuestionAnswer(answer) { revealAnswerEditor(proxy) }
+                    }
+                    answerComposer.id("answer-composer")
+                }
+                .padding(26)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .padding(26)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func revealAnswerEditor(_ proxy: ScrollViewProxy) {
+        answerComposerMode = .edit
+        DispatchQueue.main.async {
+            proxy.scrollTo("answer-composer", anchor: .top)
+            answerEditorController.focus()
         }
     }
 
@@ -472,9 +484,13 @@ private struct QuestionDetailView: View {
             .id("\(model.workspaceGeneration):question:\(question.id)")
     }
 
-    private func questionHeader(_ question: NativeQuestion) -> some View {
+    private func questionHeader(_ question: NativeQuestion, writeAnswer: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
+                Button(action: writeAnswer) {
+                    Label(LocalizedStringKey(model.editingQuestionAnswerID == nil ? "写回答" : "编辑回答"), nativeIcon: "square.and.pencil")
+                }
+                .buttonStyle(.borderless)
                 Spacer()
                 Button {
                     Task { await model.changeQuestionPrivacy(question) }
@@ -506,18 +522,19 @@ private struct QuestionDetailView: View {
                     .lineSpacing(5)
                     .textSelection(.enabled)
             }
-            HStack(spacing: 8) {
-                ForEach(question.tags, id: \.self) { tag in
-                    Button {
-                        onSelectTag(tag)
-                    } label: {
-                        Label(tag, nativeIcon: "tag.fill")
+            if !question.tags.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(question.tags, id: \.self) { tag in
+                            Button { onSelectTag(tag) } label: { Label(tag, nativeIcon: "tag.fill") }
+                                .buttonStyle(QuestionTagButtonStyle(
+                                    isSelected: tag.caseInsensitiveCompare(model.selectedQuestionTag ?? "") == .orderedSame
+                                ))
+                        }
                     }
-                    .buttonStyle(QuestionTagButtonStyle(
-                        isSelected: tag.caseInsensitiveCompare(model.selectedQuestionTag ?? "") == .orderedSame
-                    ))
                 }
-                Spacer()
+            }
+            HStack(spacing: 8) {
                 EmailContentButton(content: { .question(question, answers: model.questionAnswers) }, store: model.store)
                     .disabled(model.isLoadingQuestionAnswers)
                 Text(question.createdAt.nativeDateLabel)
@@ -530,7 +547,7 @@ private struct QuestionDetailView: View {
         }
     }
 
-    private var answersSection: some View {
+    private func answersSection(edit: @escaping (NativeQuestionAnswer) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(NativeLocalization.text("\(model.questionAnswers.count) 个回答"))
                 .font(.title3.weight(.semibold))
@@ -563,8 +580,7 @@ private struct QuestionDetailView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Button {
-                                    model.beginEditingQuestionAnswer(answer)
-                                    answerComposerMode = .edit
+                                    edit(answer)
                                 } label: {
                                     Label(
                                         LocalizedStringKey(model.editingQuestionAnswerID == answer.id ? "正在编辑" : "编辑"),
@@ -582,7 +598,7 @@ private struct QuestionDetailView: View {
                                 MarkdownArticleBody(
                                     body: answer.body,
                                     store: model.store,
-                                    articleLinks: model.articles,
+                                    articleLinkCollection: model.articleLinkCollection,
                                     onOpenArticle: model.openArticleLink
                                 )
                             }
@@ -667,7 +683,7 @@ private struct QuestionDetailView: View {
                         MarkdownArticleBody(
                             body: model.questionAnswerDraft.body,
                             store: model.store,
-                            articleLinks: model.articles,
+                            articleLinkCollection: model.articleLinkCollection,
                             onOpenArticle: model.openArticleLink
                         )
                         .padding(14)
@@ -755,6 +771,8 @@ private struct QuestionComposerSheet: View {
     @State private var bodyText = ""
     @State private var tagsText = ""
     @State private var isPrivate = false
+    @State private var publishError: String?
+    @FocusState private var titleFocused: Bool
 
     private var parsedTags: [String] { NativeQuestionTag.parse(tagsText) }
 
@@ -771,6 +789,7 @@ private struct QuestionComposerSheet: View {
                 Text("问题标题").font(.headline)
                 TextField("一句话说明你想问什么", text: $title)
                     .textFieldStyle(.roundedBorder)
+                    .focused($titleFocused)
                 Text("\(title.count) / 200")
                     .font(.caption)
                     .foregroundStyle(title.count > 200 ? .red : .secondary)
@@ -795,18 +814,16 @@ private struct QuestionComposerSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if !parsedTags.isEmpty {
-                    HStack(spacing: 7) {
-                        ForEach(parsedTags, id: \.self) { tag in
-                            Label(tag, nativeIcon: "tag.fill", iconSize: 12)
-                                .font(.caption)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        }
-                    }
+                    Text(verbatim: parsedTags.map { "#" + $0 }.joined(separator: "   "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
+            if let publishError {
+                Text(publishError).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
             HStack {
                 Toggle("私密", isOn: $isPrivate).toggleStyle(.checkbox)
                 Spacer()
@@ -814,8 +831,11 @@ private struct QuestionComposerSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button {
                     Task {
+                        publishError = nil
                         if await model.publishQuestion(title: title, body: bodyText, tagsText: tagsText, isPrivate: isPrivate) {
                             dismiss()
+                        } else {
+                            publishError = model.errorMessage
                         }
                     }
                 } label: {
@@ -837,6 +857,9 @@ private struct QuestionComposerSheet: View {
         }
         .padding(24)
         .frame(width: 620)
+        .disabled(model.isPublishingQuestion)
+        .interactiveDismissDisabled(model.isPublishingQuestion)
+        .onAppear { titleFocused = true }
     }
 }
 

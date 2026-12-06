@@ -3,10 +3,6 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private let momentFeedMaximumWidth: CGFloat = 1_360
-
-
-
 struct MomentFeedView: View {
     @Environment(\.nativeAppPalette) private var appPalette
 
@@ -27,16 +23,45 @@ struct MomentFeedView: View {
     }
 
     var body: some View {
-        let availableMomentMonths = model.availableMomentMonths
-        let availableMomentYears = Set(availableMomentMonths.map(\.year)).sorted(by: >)
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                feed(viewportWidth: viewport.size.width)
+                    .onReceive(model.momentComposer.focusRequested) {
+                        proxy.scrollTo("moment-composer", anchor: .top)
+                    }
+            }
+        }
+        .background(appPalette.canvas)
+        .tint(appPalette.accent)
+        .sheet(item: $imageBrowser) { browser in
+            MomentImageBrowserView(
+                images: browser.images,
+                initialIndex: browser.initialIndex,
+                store: model.store
+            )
+        }
+        .sheet(isPresented: $isPresentingImmersiveBrowser) {
+            MomentImmersiveBrowserView(model: model)
+        }
+        .sheet(item: $commentingMoment) { moment in
+            MomentCommentsView(model: model, moment: moment, store: model.store)
+        }
+    }
+
+    private func feed(viewportWidth: CGFloat) -> some View {
+        let inset: CGFloat = viewportWidth < 700 ? 18 : 30
+        let maximumWidth: CGFloat = momentFeedLayout == .singleColumn ? 760 : 1_280
+        let contentWidth = min(maximumWidth, max(0, viewportWidth - 2 * inset))
+        let columnCount = min(momentFeedLayout.columnCount, max(1, Int((contentWidth + 16) / (250 + 16))))
         let availableMomentTagFilters = model.availableMomentTagFilters
         let momentTimeline = model.momentTimeline
 
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Text("微博")
-                        .font(.title2.weight(.semibold))
+                        .font(.system(size: 30, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
                     Group {
                         if model.isFilteringMoments {
                             Text(NativeLocalization.text("已加载 \(model.moments.count) / \(model.filteredMomentCount) 条"))
@@ -44,7 +69,7 @@ struct MomentFeedView: View {
                             Text(NativeLocalization.text("\(model.totalMomentCount) 条"))
                         }
                     }
-                    .font(.caption.monospacedDigit())
+                    .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
 
                     Spacer()
@@ -53,8 +78,12 @@ struct MomentFeedView: View {
                         isPresentingImmersiveBrowser = true
                     } label: {
                         Label("沉浸浏览", nativeIcon: "play.rectangle.fill")
+                            .font(.callout.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(appPalette.surfaceSecondary, in: Capsule())
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .disabled(model.filteredMoments.isEmpty)
                     .help("像幻灯片一样逐页浏览当前微博，使用方向键翻页")
                     .accessibilityLabel("进入微博沉浸浏览模式")
@@ -62,133 +91,15 @@ struct MomentFeedView: View {
                 .padding(.bottom, 16)
 
                 MomentComposerSection(model: model)
+                    .id("moment-composer")
                     .padding(.bottom, 22)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 10) {
-                        TextField("搜索正文、标签或日期", text: Binding(
-                            get: { model.momentSearchText },
-                            set: {
-                                model.momentSearchText = $0
-                                model.refreshMomentFeed(after: 0.25)
-                            }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 220, maxWidth: 380)
-                        .help("可搜索正文、#标签、2026-08-22 或 2026年8月22日")
-
-                        Menu {
-                            ForEach(MomentFeedLayout.allCases) { layout in
-                                Button {
-                                    momentFeedLayoutRawValue = layout.rawValue
-                                } label: {
-                                    if momentFeedLayout == layout {
-                                        Label(LocalizedStringKey(layout.title), nativeIcon: "checkmark")
-                                    } else {
-                                        Label(LocalizedStringKey(layout.title), nativeIcon: layout.systemImage)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label(LocalizedStringKey(momentFeedLayout.title), nativeIcon: momentFeedLayout.systemImage)
-                        }
-                        .help("切换微博的单列或多列瀑布流布局")
-                        .accessibilityLabel(NativeLocalization.text("微博布局：\(NativeLocalization.string(momentFeedLayout.title, language: NativeLocalization.currentLanguage))"))
-
-                        Menu {
-                            Button {
-                                model.selectMomentDateFilter(.all)
-                            } label: {
-                                if model.momentDateFilter == .all {
-                                    Label("全部时间", nativeIcon: "checkmark")
-                                } else {
-                                    Text("全部时间")
-                                }
-                            }
-                            Button {
-                                model.selectMomentDateFilter(.today)
-                            } label: {
-                                if model.momentDateFilter == .today {
-                                    Label("今天", nativeIcon: "checkmark")
-                                } else {
-                                    Text("今天")
-                                }
-                            }
-                            Button {
-                                model.selectMomentDateFilter(.thisWeek)
-                            } label: {
-                                if model.momentDateFilter == .thisWeek {
-                                    Label("本周", nativeIcon: "checkmark")
-                                } else {
-                                    Text("本周")
-                                }
-                            }
-
-                            if !availableMomentMonths.isEmpty {
-                                Divider()
-                                Menu("按月份回顾") {
-                                    ForEach(availableMomentMonths) { month in
-                                        let filter = NativeMomentDateFilter.month(year: month.year, month: month.month)
-                                        Button {
-                                            model.selectMomentDateFilter(filter)
-                                        } label: {
-                                            if model.momentDateFilter == filter {
-                                                Label(monthLabel(month), nativeIcon: "checkmark")
-                                            } else {
-                                                Text(monthLabel(month))
-                                            }
-                                        }
-                                    }
-                                }
-                                Menu("按年份回顾") {
-                                    ForEach(availableMomentYears, id: \.self) { year in
-                                        let filter = NativeMomentDateFilter.year(year)
-                                        Button {
-                                            model.selectMomentDateFilter(filter)
-                                        } label: {
-                                            if model.momentDateFilter == filter {
-                                                Label(yearLabel(year), nativeIcon: "checkmark")
-                                            } else {
-                                                Text(yearLabel(year))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label(dateFilterLabel(model.momentDateFilter), nativeIcon: "calendar")
-                        }
-                        .help("按今天、本周、月份或年份回顾微博")
-
-                        Button {
-                            model.toggleFavoriteMomentFilter()
-                        } label: {
-                            Label(
-                                LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已筛选收藏" : "仅看收藏"),
-                                nativeIcon: model.showsOnlyFavoriteMoments ? "heart.fill" : "heart"
-                            )
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(model.showsOnlyFavoriteMoments ? appPalette.accent : appPalette.textSecondary)
-                        .labelStyle(.iconOnly)
-                        .accessibilityLabel(LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已筛选收藏" : "仅看收藏"))
-                        .accessibilityValue(Text(LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已选中" : "未选中")))
-                        .help("仅显示已收藏的微博")
-
-                        if model.isFilteringMoments {
-                            Button("清除筛选") {
-                                model.clearMomentFilters()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        Spacer(minLength: 0)
-                    }
-                    .controlSize(.regular)
+                    filterBar(compact: contentWidth < 680, columnCount: columnCount)
 
                     if !availableMomentTagFilters.isEmpty {
                         HStack(spacing: 12) {
-                            Label("标签", nativeIcon: "tag", iconSize: 14)
+                            Text("标签")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.secondary)
 
@@ -200,7 +111,7 @@ struct MomentFeedView: View {
                                             model.toggleMomentTagFilter(tagFilter.tag)
                                         } label: {
                                             HStack(spacing: 6) {
-                                                NativeIcon.image(isSelected ? "checkmark" : "number")
+                                                NativeIcon.image(isSelected ? "checkmark" : "number", size: 11)
                                                 Text(tagFilter.tag)
                                                 Text("\(tagFilter.count)")
                                                     .foregroundStyle(isSelected ? Color.white.opacity(0.78) : Color.secondary)
@@ -208,9 +119,9 @@ struct MomentFeedView: View {
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(isSelected ? Color.white : appPalette.textPrimary)
                                             .padding(.horizontal, 11)
-                                            .padding(.vertical, 7)
+                                            .padding(.vertical, 4)
                                             .background(
-                                                isSelected ? appPalette.brandBlue : appPalette.surface,
+                                                isSelected ? appPalette.brandBlue : appPalette.surfaceSecondary,
                                                 in: Capsule()
                                             )
                                         }
@@ -229,9 +140,6 @@ struct MomentFeedView: View {
                                     .foregroundStyle(appPalette.accent)
                             }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(appPalette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     if model.filteredMoments.isEmpty && (model.isLoading || model.isLoadingMoreMoments) {
@@ -246,7 +154,7 @@ struct MomentFeedView: View {
                                 .font(.headline)
                             Group {
                                 if model.isFilteringMoments {
-                                    Text("可清空搜索关键词或标签筛选后重试。")
+                                    Button("清除筛选", action: model.clearMomentFilters)
                                 } else {
                                     Text("发布第一条图文动态，它会显示在这里。")
                                 }
@@ -262,8 +170,11 @@ struct MomentFeedView: View {
                                         toggleTimelineDay(group.id)
                                     } label: {
                                         HStack(spacing: 10) {
+                                            Capsule()
+                                                .fill(appPalette.accent)
+                                                .frame(width: 3, height: 15)
                                             Text(timelineLabel(group))
-                                                .font(.headline)
+                                                .font(.title3.weight(.semibold))
 
                                             Text("\(group.moments.count)")
                                                 .font(.caption.monospacedDigit().weight(.semibold))
@@ -279,7 +190,6 @@ struct MomentFeedView: View {
                                             NativeIcon.image(pageState.collapsedTimelineDays.contains(group.id) ? "chevron.right" : "chevron.down", size: 12)
                                                 .foregroundStyle(.secondary)
                                                 .frame(width: 26, height: 26)
-                                                .background(Color.primary.opacity(0.05), in: Circle())
                                         }
                                         .contentShape(Rectangle())
                                     }
@@ -295,7 +205,7 @@ struct MomentFeedView: View {
                                     } else {
                                         MomentCardsLayout(
                                             moments: group.moments,
-                                            columnCount: momentFeedLayout.columnCount,
+                                            columnCount: columnCount,
                                             model: model,
                                             store: model.store,
                                             imageBrowser: $imageBrowser,
@@ -331,26 +241,162 @@ struct MomentFeedView: View {
                     }
                 }
             }
-            .frame(maxWidth: momentFeedMaximumWidth, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
+            .frame(maxWidth: maximumWidth, alignment: .leading)
+            .padding(.horizontal, inset)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 26)
             .padding(.bottom, 44)
         }
-        .background(appPalette.canvas)
-        .tint(appPalette.accent)
-        .sheet(item: $imageBrowser) { browser in
-            MomentImageBrowserView(
-                images: browser.images,
-                initialIndex: browser.initialIndex,
-                store: model.store
-            )
+    }
+
+    private func filterBar(compact: Bool, columnCount: Int) -> some View {
+        let layout = compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            HStack(spacing: 8) {
+                NativeIcon.image("magnifyingglass", size: 14)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("搜索正文、标签或日期", text: Binding(
+                    get: { model.momentSearchText },
+                    set: {
+                        model.momentSearchText = $0
+                        model.refreshMomentFeed(after: 0.25)
+                    }
+                ))
+                .textFieldStyle(.plain)
+                .help("可搜索正文、#标签、2026-08-22 或 2026年8月22日")
+            }
+            .padding(.horizontal, 11)
+            .frame(maxWidth: compact ? .infinity : 420, minHeight: 34)
+            .background(appPalette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 8))
+
+            if compact {
+                ScrollView(.horizontal) { filterActions(columnCount: columnCount) }
+                    .scrollIndicators(.hidden)
+            } else {
+                Spacer(minLength: 0)
+                filterActions(columnCount: columnCount)
+            }
         }
-        .sheet(isPresented: $isPresentingImmersiveBrowser) {
-            MomentImmersiveBrowserView(model: model)
+    }
+
+    private func filterActions(columnCount: Int) -> some View {
+        let availableMomentMonths = model.availableMomentMonths
+        let availableMomentYears = Set(availableMomentMonths.map(\.year)).sorted(by: >)
+        return HStack(spacing: 8) {
+            Menu {
+                ForEach(MomentFeedLayout.allCases) { layout in
+                    Button {
+                        momentFeedLayoutRawValue = layout.rawValue
+                    } label: {
+                        if momentFeedLayout == layout {
+                            Label(LocalizedStringKey(layout.title), nativeIcon: "checkmark")
+                        } else {
+                            Label(LocalizedStringKey(layout.title), nativeIcon: layout.systemImage)
+                        }
+                    }
+                }
+            } label: {
+                if columnCount < momentFeedLayout.columnCount {
+                    Label(NativeLocalization.text("最多 \(momentFeedLayout.columnCount) 列"), nativeIcon: momentFeedLayout.systemImage)
+                } else {
+                    Label(LocalizedStringKey(momentFeedLayout.title), nativeIcon: momentFeedLayout.systemImage)
+                }
+            }
+            .help("切换微博的单列或多列瀑布流布局")
+            .accessibilityLabel(NativeLocalization.text("微博布局：\(NativeLocalization.string(momentFeedLayout.title, language: NativeLocalization.currentLanguage))"))
+
+            Menu {
+                Button {
+                    model.selectMomentDateFilter(.all)
+                } label: {
+                    if model.momentDateFilter == .all {
+                        Label("全部时间", nativeIcon: "checkmark")
+                    } else {
+                        Text("全部时间")
+                    }
+                }
+                Button {
+                    model.selectMomentDateFilter(.today)
+                } label: {
+                    if model.momentDateFilter == .today {
+                        Label("今天", nativeIcon: "checkmark")
+                    } else {
+                        Text("今天")
+                    }
+                }
+                Button {
+                    model.selectMomentDateFilter(.thisWeek)
+                } label: {
+                    if model.momentDateFilter == .thisWeek {
+                        Label("本周", nativeIcon: "checkmark")
+                    } else {
+                        Text("本周")
+                    }
+                }
+
+                if !availableMomentMonths.isEmpty {
+                    Divider()
+                    Menu("按月份回顾") {
+                        ForEach(availableMomentMonths) { month in
+                            let filter = NativeMomentDateFilter.month(year: month.year, month: month.month)
+                            Button {
+                                model.selectMomentDateFilter(filter)
+                            } label: {
+                                if model.momentDateFilter == filter {
+                                    Label(monthLabel(month), nativeIcon: "checkmark")
+                                } else {
+                                    Text(monthLabel(month))
+                                }
+                            }
+                        }
+                    }
+                    Menu("按年份回顾") {
+                        ForEach(availableMomentYears, id: \.self) { year in
+                            let filter = NativeMomentDateFilter.year(year)
+                            Button {
+                                model.selectMomentDateFilter(filter)
+                            } label: {
+                                if model.momentDateFilter == filter {
+                                    Label(yearLabel(year), nativeIcon: "checkmark")
+                                } else {
+                                    Text(yearLabel(year))
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(dateFilterLabel(model.momentDateFilter), nativeIcon: "calendar")
+            }
+            .help("按今天、本周、月份或年份回顾微博")
+
+            Button {
+                model.toggleFavoriteMomentFilter()
+            } label: {
+                Label(
+                    LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已筛选收藏" : "仅看收藏"),
+                    nativeIcon: model.showsOnlyFavoriteMoments ? "heart.fill" : "heart"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(model.showsOnlyFavoriteMoments ? appPalette.accent : appPalette.textSecondary)
+            .labelStyle(.iconOnly)
+            .accessibilityLabel(LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已筛选收藏" : "仅看收藏"))
+            .accessibilityValue(Text(LocalizedStringKey(model.showsOnlyFavoriteMoments ? "已选中" : "未选中")))
+            .help("仅显示已收藏的微博")
+
+            if model.isFilteringMoments {
+                Button("清除筛选") {
+                    model.clearMomentFilters()
+                }
+                .buttonStyle(.bordered)
+            }
         }
-        .sheet(item: $commentingMoment) { moment in
-            MomentCommentsView(model: model, moment: moment, store: model.store)
-        }
+        .controlSize(.large)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func monthLabel(_ month: NativeMomentMonth) -> String {
@@ -430,7 +476,12 @@ private struct MomentCardsLayout: View, Equatable {
             HStack(alignment: .top, spacing: 16) {
                 ForEach(columns.indices, id: \.self) { index in
                     momentCards(for: columns[index])
-                    .frame(maxWidth: .infinity, alignment: .top)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                }
+                // Reserve unused tracks so short days line up with the rest of the feed.
+                ForEach(columns.count..<columnCount, id: \.self) { _ in
+                    Color.clear.frame(maxWidth: .infinity).frame(height: 0)
+                        .accessibilityHidden(true)
                 }
             }
         }
@@ -456,7 +507,6 @@ private struct MomentCardsLayout: View, Equatable {
             } onDelete: {
                 model.deleteMoment(moment)
             }
-            .frame(maxWidth: columnCount == 1 ? 860 : .infinity)
         }
     }
 
@@ -504,6 +554,7 @@ private struct MomentComposerSection: View {
     let model: NativeAppModel
     @ObservedObject var composer: NativeMomentComposerState
     @State private var isExpanded = false
+    @State private var focusRequest = 0
     @State private var isDropTargeted = false
 
     init(model: NativeAppModel) {
@@ -518,25 +569,33 @@ private struct MomentComposerSection: View {
             Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     isExpanded.toggle()
+                    if isExpanded { focusRequest += 1 }
                 }
             } label: {
-                HStack(spacing: 10) {
-                    if !isExpanded || isEditing {
-                        Text(LocalizedStringKey(isEditing ? "继续编辑" : "这一刻，有什么想记录的？"))
-                            .font(.body)
-                            .foregroundStyle(isEditing ? appPalette.textPrimary : appPalette.textSecondary)
-                    }
+                HStack(spacing: 12) {
+                    NativeIcon.image("square.and.pencil", size: 20)
+                        .foregroundStyle(appPalette.accent)
+                        .frame(width: 36, height: 36)
+                        .background(appPalette.lightBlue, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityHidden(true)
+                    Text(LocalizedStringKey(isEditing ? "继续编辑" : isExpanded ? "发布微博" : "这一刻，有什么想记录的？"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(appPalette.textPrimary)
 
                     Spacer()
 
-                    Text(LocalizedStringKey(isExpanded ? "收起" : "开始创作"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    NativeIcon.image(isExpanded ? "chevron.up" : "chevron.down", size: 11)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        Text(LocalizedStringKey(isExpanded ? "收起" : "开始创作"))
+                        NativeIcon.image(isExpanded ? "chevron.up" : "plus", size: 11)
+                    }
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(isExpanded ? appPalette.accent : .white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(isExpanded ? appPalette.lightBlue : appPalette.buttonBlue, in: Capsule())
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, isExpanded ? 10 : 14)
+                .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
@@ -551,25 +610,30 @@ private struct MomentComposerSection: View {
             }
 
             if isExpanded {
-                MomentComposerView(model: model)
+                MomentComposerView(model: model, focusRequest: focusRequest)
                     .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            if let message = composer.saveMessage {
+                Label(message, nativeIcon: "checkmark.circle", iconSize: 12)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
             }
         }
         .background(appPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(appPalette.border)
+                .strokeBorder(appPalette.accent.opacity(isDropTargeted ? 0.65 : 0.23))
+                .allowsHitTesting(false)
         }
         .onAppear {
             // Do not hide an unsaved draft or an edit session when returning to this page.
             isExpanded = isEditing || !composer.draft.isEmpty
         }
-        .onChange(of: composer.editingMomentID) { editingMomentID in
-            if editingMomentID != nil {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExpanded = true
-                }
-            }
+        .onReceive(composer.focusRequested) {
+            isExpanded = true
+            focusRequest += 1
         }
     }
 }
@@ -582,8 +646,11 @@ private struct MomentComposerView: View {
     @StateObject private var richTextController = MomentRichTextController()
     @State private var isDropTargeted = false
 
-    init(model: NativeAppModel) {
+    let focusRequest: Int
+
+    init(model: NativeAppModel, focusRequest: Int) {
         self.model = model
+        self.focusRequest = focusRequest
         _composer = ObservedObject(wrappedValue: model.momentComposer)
     }
 
@@ -612,6 +679,11 @@ private struct MomentComposerView: View {
                 removesBlankLines: true
             )
                 .frame(height: 112)
+                .task(id: focusRequest) {
+                    guard focusRequest > 0 else { return }
+                    await Task.yield()
+                    if !Task.isCancelled { richTextController.focus() }
+                }
                 .overlay(alignment: .topLeading) {
                     if model.momentDraft.text.isEmpty {
                         Text("这一刻，有什么想记录的？")
@@ -912,6 +984,7 @@ private struct MomentTagSuggestionMenu: View {
 
 private struct MomentCard: View {
     @Environment(\.nativeAppPalette) private var appPalette
+    @Environment(\.locale) private var locale
 
     let moment: NativeMoment
     let store: LocalBlogStore
@@ -933,15 +1006,74 @@ private struct MomentCard: View {
         let images = moment.imageAttachments
         let videos = moment.videoAttachments
 
+        let timeLabel = NativeTimestamp.date(from: moment.createdAt)
+            .map { $0.formatted(.dateTime.hour().minute().locale(locale)) } ?? dateLabel
+
         VStack(alignment: .leading, spacing: 0) {
+            if !isCollapsed {
+                if !images.isEmpty {
+                    MomentDeferredMedia(height: MomentMediaSizing.imageHeight(count: images.count, width: availableWidth)) {
+                        MomentImageGrid(images: images, store: store, onOpenImage: onOpenImage)
+                    }
+                }
+
+                if !displayContent.text.isEmpty || !moment.tags.isEmpty || !moment.audioAttachments.isEmpty || !videos.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !displayContent.text.isEmpty {
+                            MomentStyledText(text: displayContent.text, runs: displayContent.runs)
+                                .font(.body)
+                                .lineSpacing(3)
+                        }
+
+                        if !moment.tags.isEmpty {
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 7) {
+                                    ForEach(moment.tags, id: \.self) { tag in
+                                        Button {
+                                            onSelectTag(tag)
+                                        } label: {
+                                            Text("#\(tag)")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(appPalette.accent)
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 5)
+                                                .background(appPalette.accent.opacity(0.09), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(NativeLocalization.text("筛选标签 #\(tag)"))
+                                    }
+                                }
+                            }
+                            .scrollIndicators(.hidden)
+                        }
+
+                        ForEach(moment.audioAttachments) { audio in
+                            MomentInlineAudioPlayer(media: audio, store: store)
+                        }
+
+                        if !videos.isEmpty {
+                            MomentDeferredMedia(height: MomentMediaSizing.videoHeight(count: videos.count, width: max(1, availableWidth - 28))) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(videos) { video in
+                                        MomentInlineVideoPlayer(media: video, store: store, posterMaxPixelSize: videoPosterMaxPixelSize)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
             HStack(alignment: .center, spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { isCollapsed.toggle() }
                 } label: {
                     HStack(spacing: 8) {
                         NativeIcon.image(isCollapsed ? "chevron.right" : "chevron.down", size: 11)
-                        Text(dateLabel)
-                            .font(.caption.weight(.medium))
+                        Text(timeLabel)
+                            .font(.callout.monospacedDigit())
+                            .lineLimit(1)
                     }
                     .foregroundStyle(appPalette.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -957,11 +1089,27 @@ private struct MomentCard: View {
                         .accessibilityLabel("私密")
                 }
 
+                if !isCollapsed {
+                    Button(action: onComment) {
+                        HStack(spacing: 4) {
+                            NativeIcon.image("text.bubble", size: 13)
+                            if moment.commentCount > 0 {
+                                Text("\(moment.commentCount)").monospacedDigit()
+                            }
+                        }
+                        .frame(minWidth: 28, minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(NativeLocalization.text("评论 \(moment.commentCount)"))
+                    .help("查看和发表微博评论")
+                }
+
                 Button(action: onToggleFavorite) {
                     NativeIcon.image(moment.isFavorite ? "heart.fill" : "heart", size: 14)
                         .foregroundStyle(moment.isFavorite ? appPalette.accent : appPalette.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color.primary.opacity(0.045), in: Circle())
+                        .frame(width: 28, height: 28)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -976,12 +1124,12 @@ private struct MomentCard: View {
                         Label("发送邮件…", nativeIcon: "envelope")
                     }
                     if moment.isPrivate {
-                    NativeIcon.image("lock.fill", size: 12)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("私密")
-                }
+                        NativeIcon.image("lock.fill", size: 12)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("私密")
+                    }
 
-                Button(action: onToggleFavorite) {
+                    Button(action: onToggleFavorite) {
                         Label(
                             LocalizedStringKey(moment.isFavorite ? "取消收藏" : "收藏微博"),
                             nativeIcon: moment.isFavorite ? "heart.slash" : "heart"
@@ -994,93 +1142,26 @@ private struct MomentCard: View {
                 } label: {
                     NativeIcon.image("ellipsis", size: 14)
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color.primary.opacity(0.045), in: Circle())
+                        .frame(width: 28, height: 28)
                         .contentShape(Circle())
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .help("更多操作")
                 .accessibilityLabel("微博更多操作")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.045))
-
-            if !isCollapsed {
-                VStack(alignment: .leading, spacing: 12) {
-                    if !displayContent.text.isEmpty {
-                        MomentStyledText(text: displayContent.text, runs: displayContent.runs)
-                            .font(.body)
-                            .lineSpacing(3)
-                    }
-
-                    if !moment.tags.isEmpty {
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 7) {
-                                ForEach(moment.tags, id: \.self) { tag in
-                                    Button {
-                                        onSelectTag(tag)
-                                    } label: {
-                                        Text("#\(tag)")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(appPalette.accent)
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(appPalette.accent.opacity(0.09), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(NativeLocalization.text("筛选标签 #\(tag)"))
-                                }
-                            }
-                        }
-                        .scrollIndicators(.hidden)
-                    }
-
-                    if !images.isEmpty {
-                        MomentDeferredMedia(height: MomentMediaSizing.imageHeight(count: images.count, width: max(1, min(availableWidth, 860) - 36))) {
-                            MomentImageGrid(images: images, store: store, onOpenImage: onOpenImage)
-                        }
-                    }
-
-                    ForEach(moment.audioAttachments) { audio in
-                        MomentInlineAudioPlayer(media: audio, store: store)
-                    }
-
-                    if !videos.isEmpty {
-                        MomentDeferredMedia(height: MomentMediaSizing.videoHeight(count: videos.count, width: max(1, min(availableWidth, 860) - 36))) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(videos) { video in
-                                    MomentInlineVideoPlayer(media: video, store: store, posterMaxPixelSize: videoPosterMaxPixelSize)
-                                }
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button(action: onComment) {
-                            Label(NativeLocalization.text("评论 \(moment.commentCount)"), nativeIcon: "text.bubble", iconSize: 12)
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(appPalette.accent)
-                        .help("查看和发表微博评论")
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-            }
+            .padding(.vertical, 4)
         }
         .background(appPalette.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(isHovered ? appPalette.blue.opacity(0.5) : appPalette.border)
                 .allowsHitTesting(false)
         }
-        .shadow(color: appPalette.shadow.opacity(isHovered ? 0.10 : 0.05), radius: isHovered ? 14 : 9, y: 4)
-        .scaleEffect(isHovered ? 1.002 : 1)
+        .shadow(color: appPalette.shadow.opacity(0.045), radius: 4, y: 2)
         .animation(.easeOut(duration: 0.16), value: isHovered)
         .onHover { isHovered = $0 }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1308,30 +1389,18 @@ private struct MomentStyledText: View {
 }
 
 struct MomentImageGrid: View {
+    @Environment(\.nativeAppPalette) private var appPalette
     let images: [NativeMedia]
     let store: LocalBlogStore
     let onOpenImage: (Int) -> Void
 
-    private let spacing: CGFloat = 6
-
-    private var columns: Int {
-        images.count == 1 ? 1 : images.count == 2 ? 2 : 3
-    }
-
-    private var imageTileSize: CGFloat {
-        images.count == 1 ? 320 : images.count == 2 ? 176 : 128
-    }
-
-    private var imageHeight: CGFloat {
-        images.count == 1 ? 240 : imageTileSize
-    }
-
     var body: some View {
+        let columns = MomentMediaSizing.imageColumns(count: images.count)
         // Each post has at most nine attachments. The column already virtualizes
         // posts, so an additional scroll-aware lazy grid only adds layout work.
-        VStack(alignment: .leading, spacing: spacing) {
+        VStack(alignment: .leading, spacing: MomentMediaSizing.imageGap) {
             ForEach(0..<((images.count + columns - 1) / columns), id: \.self) { row in
-                HStack(spacing: spacing) {
+                HStack(spacing: MomentMediaSizing.imageGap) {
                     ForEach(0..<columns, id: \.self) { column in
                         let index = row * columns + column
                         if images.indices.contains(index) {
@@ -1343,7 +1412,6 @@ struct MomentImageGrid: View {
                 }
             }
         }
-        .frame(maxWidth: CGFloat(columns) * imageTileSize + CGFloat(columns - 1) * spacing, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(images.count == 1 ? Text("1 张图片") : Text(NativeLocalization.text("\(images.count) 张图片")))
         .accessibilityHint("打开图片浏览器，可在浏览器中逐张查看")
@@ -1355,15 +1423,15 @@ struct MomentImageGrid: View {
         Button {
             onOpenImage(index)
         } label: {
-            MomentSizedThumbnail(media: image, store: store)
-                .aspectRatio(imageTileSize / imageHeight, contentMode: .fit)
-                .background(.quinary, in: RoundedRectangle(cornerRadius: 8))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Color.clear
+                .aspectRatio(images.count == 1 ? MomentMediaSizing.singleImageRatio : 1, contentMode: .fit)
+                .frame(maxHeight: images.count == 1 ? MomentMediaSizing.singleImageMaxHeight : nil)
+                .frame(maxWidth: .infinity)
+                .background(appPalette.surfaceSecondary)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(.primary.opacity(0.18), lineWidth: 1)
-                        .allowsHitTesting(false)
+                    MomentSizedThumbnail(media: image, store: store)
                 }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(NativeLocalization.text("放大浏览图片 \(image.name)"))

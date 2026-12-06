@@ -1,6 +1,9 @@
 import Foundation
 
 extension LocalBlogStore {
+    private static let unlinkedMentionMarkerExpression = try! NSRegularExpression(
+        pattern: #"\[\[__leon_unlinked_mention__\|([^\]]+)\]\]"#
+    )
     public func search(
         _ rawQuery: String,
         restrictingTo forcedTypes: Set<NativeSearchDocumentType> = [],
@@ -36,6 +39,20 @@ extension LocalBlogStore {
         }
         let indexedTerms = query.textTerms.filter { $0.count >= 3 }
         let shortTerms = query.textTerms.filter { $0.count < 3 }
+        let clampedLimit = min(max(limit, 1), 200)
+
+        // When there are no >= 3-char FTS terms and every short term maps to a
+        // content_short_search token, query the indexed base tables directly
+        // instead of scanning the entire content_search FTS5 virtual table.
+        if indexedTerms.isEmpty,
+           shortTerms.allSatisfy({ shortSearchToken(for: $0) != nil }) {
+            return try searchBaseTables(
+                query: query,
+                shortTokens: shortTerms.compactMap(shortSearchToken(for:)),
+                effectiveTypes: effectiveTypes,
+                limit: clampedLimit
+            )
+        }
 
         if !indexedTerms.isEmpty {
             let expression = indexedTerms
@@ -122,7 +139,7 @@ extension LocalBlogStore {
         let ordering = indexedTerms.isEmpty
             ? "updated_at DESC"
             : "bm25(content_search, 0.0, 0.0, 8.0, 7.0, 3.0, 4.0, 2.0, 2.0, 5.0, 0.0, 0.0, 0.0) ASC, updated_at DESC"
-        values.append(.integer(min(max(limit, 1), 200)))
+        values.append(.integer(clampedLimit))
 
         var results: [NativeGlobalSearchResult] = []
         try db().query(
@@ -170,20 +187,188 @@ extension LocalBlogStore {
         return results
     }
 
+    private func searchBaseTables(
+        query: NativeGlobalSearchQuery,
+        shortTokens: [String],
+        effectiveTypes: Set<NativeSearchDocumentType>,
+        limit: Int
+    ) throws -> [NativeGlobalSearchResult] {
+        let includeArticles = effectiveTypes.isEmpty || effectiveTypes.contains(.article)
+        let includeMoments = (effectiveTypes.isEmpty || effectiveTypes.contains(.moment))
+            && query.status == nil
+            && query.propertyFilters.isEmpty
+
+        var unionBranches: [String] = []
+        var values: [SQLiteValue] = []
+
+        if includeArticles {
+            var predicates = ["deleted_at IS NULL"]
+            if !showsPrivateContent { predicates.append("is_private = 0") }
+            for token in shortTokens {
+                predicates.append("""
+                slug IN (
+                    SELECT document_id FROM content_short_search
+                    WHERE document_type = 'article' AND content_short_search MATCH ?
+                )
+                """)
+                values.append(.text("\"\(token.replacingOccurrences(of: "\"", with: "\"\""))\""))
+            }
+            for tag in query.tags {
+                predicates.append("""
+                EXISTS (
+                    SELECT 1 FROM article_tags AS tag_filter
+                    WHERE tag_filter.article_slug = articles.slug
+                      AND tag_filter.normalized_tag = ?
+                )
+                """)
+                values.append(.text(normalizedSearchIdentity(tag)))
+            }
+            if let status = query.status {
+                predicates.append("status = ?")
+                values.append(.text(status.rawValue))
+            }
+            if let after = query.after {
+                predicates.append("COALESCE(published_at, updated_at) >= ?")
+                values.append(.text(NativeTimestamp.string(from: after)))
+            }
+            if let before = query.before {
+                predicates.append("COALESCE(published_at, updated_at) < ?")
+                values.append(.text(NativeTimestamp.string(from: before)))
+            }
+            for property in query.propertyFilters {
+                predicates.append("""
+                EXISTS (
+                    SELECT 1 FROM article_properties AS property_filter
+                    WHERE property_filter.article_slug = articles.slug
+                      AND property_filter.normalized_key = ?
+                      AND property_filter.normalized_value = ?
+                )
+                """)
+                values.append(.text(normalizedSearchIdentity(property.key)))
+                values.append(.text(normalizedSearchIdentity(property.value)))
+            }
+            unionBranches.append("""
+            SELECT 'article' AS document_type, slug AS document_id, title,
+                   substr(body, 1, 320) AS body_preview, excerpt, tags_json AS tags,
+                   category, status, COALESCE(published_at, updated_at) AS created_at, updated_at
+            FROM articles
+            WHERE \(predicates.joined(separator: " AND "))
+            """)
+        }
+
+        if includeMoments {
+            var predicates = ["deleted_at IS NULL"]
+            if !showsPrivateContent { predicates.append("is_private = 0") }
+            for token in shortTokens {
+                predicates.append("""
+                id IN (
+                    SELECT document_id FROM content_short_search
+                    WHERE document_type = 'moment' AND content_short_search MATCH ?
+                )
+                """)
+                values.append(.text("\"\(token.replacingOccurrences(of: "\"", with: "\"\""))\""))
+            }
+            for tag in query.tags {
+                predicates.append("""
+                EXISTS (
+                    SELECT 1 FROM moment_tags AS tag_filter
+                    WHERE tag_filter.moment_id = moments.id
+                      AND tag_filter.normalized_tag = ?
+                )
+                """)
+                values.append(.text(normalizedSearchIdentity(tag)))
+            }
+            if let after = query.after {
+                predicates.append("created_at >= ?")
+                values.append(.text(NativeTimestamp.string(from: after)))
+            }
+            if let before = query.before {
+                predicates.append("created_at < ?")
+                values.append(.text(NativeTimestamp.string(from: before)))
+            }
+            unionBranches.append("""
+            SELECT 'moment' AS document_type, id AS document_id,
+                   CASE WHEN trim(text) = '' THEN '媒体微博'
+                        ELSE substr(replace(replace(text, char(10), ' '), char(13), ' '), 1, 80) END AS title,
+                   substr(text, 1, 320) AS body_preview, '' AS excerpt,
+                   COALESCE(tags_json, '[]') AS tags, '' AS category, '' AS status,
+                   created_at, updated_at
+            FROM moments
+            WHERE \(predicates.joined(separator: " AND "))
+            """)
+        }
+
+        guard !unionBranches.isEmpty else { return [] }
+        values.append(.integer(limit))
+
+        let sql = unionBranches.count == 1
+            ? "\(unionBranches[0]) ORDER BY updated_at DESC LIMIT ?"
+            : "SELECT * FROM (\(unionBranches.joined(separator: " UNION ALL "))) ORDER BY updated_at DESC LIMIT ?"
+
+        var results: [NativeGlobalSearchResult] = []
+        try db().query(sql, values: values, checkingCancellation: true) { row in
+            guard let typeValue = row.text(at: 0),
+                  let documentType = NativeSearchDocumentType(rawValue: typeValue),
+                  let documentID = row.text(at: 1),
+                  let storedTitle = row.text(at: 2),
+                  let body = row.text(at: 3),
+                  let excerpt = row.text(at: 4),
+                  let tagsJSON = row.text(at: 5),
+                  let updatedAt = row.text(at: 9) else {
+                throw NativeStoreError.fileSystem(NativeLocalization.text("SQLite：全文搜索结果不完整"))
+            }
+            let fallback = excerpt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? body : excerpt
+            results.append(NativeGlobalSearchResult(
+                documentType: documentType,
+                documentID: documentID,
+                title: storedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (documentType == .moment ? "媒体微博" : "未命名文章")
+                    : storedTitle,
+                snippet: compactSearchSnippet(fallback),
+                tags: (try? decode(tagsJSON)) ?? [],
+                category: row.text(at: 6).flatMap { $0.isEmpty ? nil : $0 },
+                status: row.text(at: 7).flatMap(NativeArticleStatus.init(rawValue:)),
+                timestamp: row.text(at: 8) ?? updatedAt
+            ))
+        }
+        return results
+    }
+
     /// Reads incrementally maintained raw wiki-link references and resolves them
     /// against current titles, slugs, paths, and aliases without loading bodies.
     public func articleRelations(for slug: String) throws -> NativeArticleRelations {
         try prepare()
         try Task.checkCancellation()
         let safeSlug = try requireSafeSegment(slug, label: "文章 slug")
-        let summaries = try allArticleSummaries()
-        try Task.checkCancellation()
-        guard let article = summaries.first(where: { $0.slug == safeSlug }) else {
+        let database = try db()
+        let dataVersion = try database.integer("PRAGMA data_version") ?? 0
+        let totalChanges = database.totalChanges
+        let currentPrivacy = showsPrivateContent
+
+        let summariesBySlug: [String: NativeArticleSummary]
+        let resolver: NativeArticleLinkIdentityIndex
+        if let cached = cachedArticleRelationIndex,
+           cached.dataVersion == dataVersion,
+           cached.totalChanges == totalChanges,
+           cached.showsPrivate == currentPrivacy {
+            summariesBySlug = cached.summariesBySlug
+            resolver = cached.resolver
+        } else {
+            let summaries = try allArticleSummaries(checkingCancellation: true)
+            try Task.checkCancellation()
+            summariesBySlug = Dictionary(uniqueKeysWithValues: summaries.map { ($0.slug, $0) })
+            resolver = NativeArticleLinkIdentityIndex(summaries)
+            cachedArticleRelationIndex = (
+                dataVersion: dataVersion,
+                totalChanges: totalChanges,
+                showsPrivate: currentPrivacy,
+                summariesBySlug: summariesBySlug,
+                resolver: resolver
+            )
+        }
+        guard let article = summariesBySlug[safeSlug] else {
             throw NativeStoreError.notFound
         }
-
-        let summariesBySlug = Dictionary(uniqueKeysWithValues: summaries.map { ($0.slug, $0) })
-        let resolver = NativeArticleLinkIdentityIndex(summaries)
         let outgoing = try indexedOutgoingArticles(
             from: article.slug,
             summariesBySlug: summariesBySlug,
@@ -239,10 +424,7 @@ extension LocalBlogStore {
             limitedBy: analysis.body.endIndex
         ) ?? analysis.body.endIndex
         let markedSnippet = String(analysis.body[lower..<upper])
-        let markerExpression = try! NSRegularExpression(
-            pattern: #"\[\[__leon_unlinked_mention__\|([^\]]+)\]\]"#
-        )
-        let cleanedSnippet = markerExpression.stringByReplacingMatches(
+        let cleanedSnippet = Self.unlinkedMentionMarkerExpression.stringByReplacingMatches(
             in: markedSnippet,
             range: NSRange(markedSnippet.startIndex..., in: markedSnippet),
             withTemplate: "$1"

@@ -10,6 +10,7 @@ public struct NativeSettingsView: View {
     @StateObject private var readingPreferences: NativeReadingPreferences
     @ObservedObject var languagePreferences: NativeLanguagePreferences
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var visibleSnapshotCount = 12
 
     public init(model: NativeAppModel) {
         self.model = model
@@ -178,7 +179,9 @@ public struct NativeSettingsView: View {
             }
 
             Section(NativeLocalization.text("命令与快捷键")) {
-                NativeCommandSettingsPanel(model: model)
+                DisclosureGroup("管理命令与快捷键") {
+                    NativeCommandSettingsPanel(model: model)
+                }
             }
 
             Section(NativeLocalization.text("第一方模块")) {
@@ -356,16 +359,15 @@ public struct NativeSettingsView: View {
                 if !model.backupSnapshots.isEmpty {
                     DisclosureGroup("快照浏览（\(model.backupSnapshots.count)）") {
                         VStack(spacing: 8) {
-                            ForEach(Array(model.backupSnapshots.prefix(12))) { snapshot in
+                            let visibleSnapshots = model.backupSnapshots.prefix(visibleSnapshotCount)
+                            ForEach(visibleSnapshots) { snapshot in
                                 BackupSnapshotRow(model: model, snapshot: snapshot)
-                                if snapshot.id != model.backupSnapshots.prefix(12).last?.id {
+                                if snapshot.id != visibleSnapshots.last?.id {
                                     Divider()
                                 }
                             }
-                            if model.backupSnapshots.count > 12 {
-                                Text(NativeLocalization.text("其余 \(model.backupSnapshots.count - 12) 个快照可在备份目录中查看。"))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            if visibleSnapshots.count < model.backupSnapshots.count {
+                                Button("显示更多快照") { visibleSnapshotCount += 12 }
                             }
                         }
                         .padding(.top, 8)
@@ -386,11 +388,6 @@ public struct NativeSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
-                Text("这是完全原生的 SwiftUI 应用，不依赖 Safari、Chrome、WKWebView、Node.js 或本地 HTTP 服务。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -400,6 +397,7 @@ public struct NativeSettingsView: View {
         .nativeAppTheme(preferences: appearancePreferences)
         .task { readingPreferences.prepare(for: model.currentUser.id) }
         .onChange(of: model.currentUser.id) { readingPreferences.prepare(for: $0) }
+        .onChange(of: model.backupDirectoryPath) { _ in visibleSnapshotCount = 12 }
     }
 
     private func typographySlider(
@@ -435,6 +433,7 @@ private struct NativeCommandSettingsPanel: View {
     @ObservedObject var model: NativeAppModel
     @ObservedObject private var preferences: NativeCommandPreferences
     @State private var query = ""
+    @State private var confirmsReset = false
 
     init(model: NativeAppModel) {
         self.model = model
@@ -463,30 +462,46 @@ private struct NativeCommandSettingsPanel: View {
     }
 
     var body: some View {
+        let matches = definitions
         VStack(alignment: .leading, spacing: 12) {
-            TextField("筛选命令", text: $query)
-                .textFieldStyle(.roundedBorder)
+            HStack {
+                TextField("筛选命令", text: $query).textFieldStyle(.roundedBorder)
+                if !query.isEmpty {
+                    Button("清空搜索") { query = "" }.buttonStyle(.borderless)
+                }
+            }
 
             Text("快捷键由统一命令注册表驱动，修改后菜单和命令面板会同步更新。点击快捷键开始录制；Delete 移除，Esc 取消。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            ForEach(definitions) { definition in
+            if matches.isEmpty {
+                Text("没有匹配的命令").foregroundStyle(.secondary)
+            }
+
+            ForEach(matches) { definition in
                 NativeCommandShortcutRow(
                     definition: definition,
                     preferences: preferences,
                     registry: model.commandRegistry
                 )
-                if definition.id != definitions.last?.id { Divider() }
+                if definition.id != matches.last?.id { Divider() }
             }
 
             HStack {
-                Text(NativeLocalization.text("共 \(definitions.count) 个命令"))
+                Text(NativeLocalization.text("共 \(matches.count) 个命令"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("恢复全部默认设置") { preferences.resetAll() }
+                Button("恢复全部默认设置") { confirmsReset = true }
                     .controlSize(.small)
+                    .disabled(preferences.state == NativeCommandPreferenceState())
+                    .confirmationDialog("恢复默认命令设置？", isPresented: $confirmsReset) {
+                        Button("恢复全部默认设置", role: .destructive) { preferences.resetAll() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将重置快捷键、固定命令和最近使用记录。")
+                    }
             }
         }
         .padding(.vertical, 4)

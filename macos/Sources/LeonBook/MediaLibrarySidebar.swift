@@ -10,12 +10,7 @@ struct NativeMediaLibrarySidebar: View {
             row("默认分组", icon: "tray", scope: .defaultGroup, localized: true)
             ForEach(library.groups) { group in
                 row(group.name, icon: "folder", scope: .group(group.id))
-                    .contextMenu {
-                        Button("重命名影音分组") { library.editGroup(group, onChange: onChange) }
-                        Button("删除影音分组", role: .destructive) {
-                            library.confirmDeleteGroup(group, onChange: onChange)
-                        }
-                    }
+                    .contextMenu { MediaGroupActions(library: library, group: group, onChange: onChange) }
             }
             Button { library.editGroup(onChange: onChange) } label: {
                 Label("新建影音分组", nativeIcon: "folder.badge.plus")
@@ -46,5 +41,16 @@ struct NativeMediaLibrarySidebar: View {
         }
         .buttonStyle(SidebarNavigationButtonStyle(isSelected: library.scope == scope))
         .accessibilityAddTraits(library.scope == scope ? .isSelected : [])
+    }
+}
+
+struct MediaGroupActions: View {
+    let library: NativeMediaLibraryModel
+    let group: NativeMediaGroup
+    let onChange: () -> Void
+
+    var body: some View {
+        Button("重命名影音分组") { library.editGroup(group, onChange: onChange) }
+        Button("删除影音分组", role: .destructive) { library.confirmDeleteGroup(group, onChange: onChange) }
     }
 }

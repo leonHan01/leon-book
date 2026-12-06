@@ -66,6 +66,14 @@ actor NativeImagePipeline {
         }
     }
 
+    func cachedThumbnailURL(from url: URL, maxPixelSize: Int) -> URL? {
+        NativeImageDecoder.existingThumbnailCacheURL(for: url, maxPixelSize: maxPixelSize)
+    }
+
+    func ensureThumbnailFile(from url: URL, maxPixelSize: Int) -> URL? {
+        NativeImageDecoder.ensureThumbnailFile(from: url, maxPixelSize: maxPixelSize)
+    }
+
     var cachedByteCount: Int { cache.retainedBytes }
 
     private func cacheKey(for url: URL, mode: NativeImageLoadMode) -> String {
@@ -111,6 +119,35 @@ private enum NativeImageDecoder {
             cgImage: image,
             size: NSSize(width: image.width, height: image.height)
         )
+    }
+
+    static func existingThumbnailCacheURL(for sourceURL: URL, maxPixelSize: Int) -> URL? {
+        let cachedURL = thumbnailCacheURL(for: sourceURL, maxPixelSize: maxPixelSize)
+        guard FileManager.default.fileExists(atPath: cachedURL.path) else { return nil }
+        return cachedURL
+    }
+
+    static func ensureThumbnailFile(from url: URL, maxPixelSize: Int) -> URL? {
+        let cachedURL = thumbnailCacheURL(for: url, maxPixelSize: maxPixelSize)
+        if FileManager.default.fileExists(atPath: cachedURL.path) {
+            return cachedURL
+        }
+        guard !Task.isCancelled,
+              let source = CGImageSourceCreateWithURL(
+                url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary
+              ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              !Task.isCancelled else { return nil }
+        persistThumbnail(image, at: cachedURL)
+        return FileManager.default.fileExists(atPath: cachedURL.path) ? cachedURL : nil
     }
 
     private static func fullSizeImage(from url: URL) -> NSImage? {

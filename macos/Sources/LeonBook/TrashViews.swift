@@ -3,6 +3,11 @@ import SwiftUI
 
 struct TrashView: View {
     @ObservedObject var model: NativeAppModel
+    @State private var restoredItem: NativeTrashItem?
+
+    private var actionsUnavailable: Bool {
+        model.isLoading || model.isBackingUp || model.isSwitchingWorkspace || model.loadingOperations.contains(.trash)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -10,18 +15,24 @@ struct TrashView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("回收站")
                         .font(.title2.weight(.semibold))
-                    Text("删除的文章和微博会保留 30 天，之后自动永久删除。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    if let restoredItem {
+                        Label(NativeLocalization.text("已恢复“\(restoredItem.title)”"), nativeIcon: "checkmark.circle")
+                            .font(.callout)
+                            .lineLimit(1)
+                    } else {
+                        Text("删除的文章和微博会保留 30 天，之后自动永久删除。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button("清空回收站", role: .destructive, action: confirmEmptyTrash)
-                    .disabled(model.trashItems.isEmpty || model.isLoading || model.loadingOperations.contains(.trash))
+                    .disabled(model.trashItems.isEmpty || actionsUnavailable)
             }
             .padding(22)
             Divider()
 
-            if model.trashItems.isEmpty && (model.isLoading || model.loadingOperations.contains(.refresh)) {
+            if model.trashItems.isEmpty && (model.isLoading || model.loadingOperations.contains(.refresh) || model.loadingOperations.contains(.trash)) {
                 NativeLoadingPlaceholder(title: NativeLocalization.text("正在加载…"))
             } else if model.trashItems.isEmpty {
                 EmptyState(
@@ -35,10 +46,10 @@ struct TrashView: View {
                 List(model.trashItems) { item in
                     TrashRow(
                         item: item,
-                        onRestore: { model.restoreTrash(item) },
+                        onRestore: { model.restoreTrash(item) { restoredItem = item } },
                         onPermanentDelete: { confirmPermanentDelete(item) }
                     )
-                    .disabled(model.loadingOperations.contains(.trash))
+                    .disabled(actionsUnavailable)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 7, leading: 18, bottom: 7, trailing: 18))
                 }
@@ -46,30 +57,45 @@ struct TrashView: View {
                 .scrollContentBackground(.hidden)
             }
         }
+        .task(id: restoredItem?.id) {
+            guard restoredItem != nil else { return }
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+            catch { return }
+            restoredItem = nil
+        }
+        .onChange(of: model.workspaceGeneration) { _ in restoredItem = nil }
     }
 
     private func confirmPermanentDelete(_ item: NativeTrashItem) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = NativeLocalization.text("彻底删除“\(item.title)”？")
-        alert.informativeText = NativeLocalization.text("内容和关联的本地媒体会立即永久删除，无法恢复。")
-        alert.addButton(withTitle: NativeLocalization.text("永久删除"))
-        alert.addButton(withTitle: NativeLocalization.text("取消"))
-        alert.buttons.first?.hasDestructiveAction = true
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        model.permanentlyDeleteTrash(item)
+        if confirmsDeletion(
+            title: NativeLocalization.text("彻底删除“\(item.title)”？"),
+            detail: NativeLocalization.text("内容和关联的本地媒体会立即永久删除，无法恢复。"),
+            action: NativeLocalization.text("永久删除")
+        ) {
+            model.permanentlyDeleteTrash(item)
+        }
     }
 
     private func confirmEmptyTrash() {
+        if confirmsDeletion(
+            title: NativeLocalization.text("清空回收站？"),
+            detail: NativeLocalization.text("回收站中的所有文章、微博和关联媒体都会立即永久删除，无法恢复。"),
+            action: NativeLocalization.text("清空回收站")
+        ) {
+            model.emptyTrash()
+        }
+    }
+
+    private func confirmsDeletion(title: String, detail: String, action: String) -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = NativeLocalization.text("清空回收站？")
-        alert.informativeText = NativeLocalization.text("回收站中的所有文章、微博和关联媒体都会立即永久删除，无法恢复。")
-        alert.addButton(withTitle: NativeLocalization.text("清空回收站"))
+        alert.messageText = title
+        alert.informativeText = detail
         alert.addButton(withTitle: NativeLocalization.text("取消"))
-        alert.buttons.first?.hasDestructiveAction = true
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        model.emptyTrash()
+        let deleteButton = alert.addButton(withTitle: action)
+        deleteButton.hasDestructiveAction = true
+        deleteButton.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }
 
@@ -94,6 +120,8 @@ private struct TrashRow: View {
                 HStack(spacing: 8) {
                     Text(item.title)
                         .font(.headline)
+                        .lineLimit(2)
+                        .help(item.title)
                     Text(LocalizedStringKey(item.kind.label))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(appPalette.textSecondary)

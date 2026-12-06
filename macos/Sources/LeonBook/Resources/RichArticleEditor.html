@@ -791,19 +791,31 @@ body.readonly #document p:only-child:has(>br:only-child)::before { content: none
     }
   });
   let readerViewportTop = 0;
+  let lastStickyAudioOffset = '';
   function updateStickyAudio() {
     const first = root.firstElementChild;
-    const players = root.querySelectorAll('audio');
-    const source = players[0]?.dataset.originalSrc || players[0]?.getAttribute('src') || '';
-    const eligible = first?.matches('figure[data-type=audio]') && players.length === 1 &&
-      first.contains(players[0]) && /\.mp3(?:[?#]|$)/i.test(source);
-    if (eligible) root.dataset.stickyAudio = 'true'; else delete root.dataset.stickyAudio;
+    const firstIsAudio = first?.matches('figure[data-type=audio]') ?? false;
+    let eligible = false;
+    if (firstIsAudio) {
+      const players = root.querySelectorAll('audio');
+      const source = players[0]?.dataset.originalSrc || players[0]?.getAttribute('src') || '';
+      eligible = players.length === 1 && first.contains(players[0]) && /\.mp3(?:[?#]|$)/i.test(source);
+    }
+    if (eligible) {
+      if (root.dataset.stickyAudio !== 'true') root.dataset.stickyAudio = 'true';
+    } else if (root.dataset.stickyAudio) {
+      delete root.dataset.stickyAudio;
+    }
     let offset = 0;
     if (eligible && embeddedReader) {
       offset = Math.max(0, Math.min(readerViewportTop - first.offsetTop,
         root.offsetHeight - first.offsetTop - first.offsetHeight));
     }
-    root.style.setProperty('--reader-audio-offset', `${offset}px`);
+    const nextOffset = `${offset}px`;
+    if (lastStickyAudioOffset !== nextOffset) {
+      lastStickyAudioOffset = nextOffset;
+      root.style.setProperty('--reader-audio-offset', nextOffset);
+    }
   }
   function prepareBlocks() {
     updateStickyAudio();
@@ -1052,8 +1064,29 @@ body.readonly #document p:only-child:has(>br:only-child)::before { content: none
     const index = historyIndex + delta; if (index < 0 || index >= history.length) return;
     history[historyIndex].selection = captureSelection() || history[historyIndex].selection;
     editorUI.reset(); columnLayout.reset(); hideSelectionToolbar(); pendingImagePastes.clear(); historyIndex = index; lastEdit = 0;
-    const parsed = document.createElement('template'); parsed.innerHTML = history[index].parts.join('');
-    articleImages.reset(); root.replaceChildren(articleImages.stageHTML(parsed.content.querySelector('article').innerHTML)); prepareBlocks(); closeMenu();
+    const currentParts = bodyParts();
+    const targetParts = history[index].parts;
+    const currentBlocks = currentParts.slice(1, -1);
+    const targetBlocks = targetParts.slice(1, -1);
+    let prefix = 0;
+    const limit = Math.min(currentBlocks.length, targetBlocks.length);
+    while (prefix < limit && currentBlocks[prefix] === targetBlocks[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < limit - prefix && currentBlocks[currentBlocks.length - 1 - suffix] === targetBlocks[targetBlocks.length - 1 - suffix]) suffix++;
+    if (root.childNodes.length === currentBlocks.length && (prefix > 0 || suffix > 0)) {
+      const removeEnd = currentBlocks.length - suffix;
+      for (let i = removeEnd - 1; i >= prefix; i--) root.childNodes[i].remove();
+      const replacementHTML = targetBlocks.slice(prefix, targetBlocks.length - suffix).join('');
+      if (replacementHTML) {
+        const anchor = root.childNodes[prefix] || null;
+        root.insertBefore(articleImages.stageHTML(replacementHTML), anchor);
+      }
+      needsPreparation = true;
+    } else {
+      const parsed = document.createElement('template'); parsed.innerHTML = targetParts.join('');
+      articleImages.reset(); root.replaceChildren(articleImages.stageHTML(parsed.content.querySelector('article').innerHTML));
+    }
+    prepareBlocks(); closeMenu();
     markdownTail = null;
     if (!restoreSelection(history[index].selection, true)) focusBlock(root.firstElementChild);
     const exit = history[index].markdownExit;

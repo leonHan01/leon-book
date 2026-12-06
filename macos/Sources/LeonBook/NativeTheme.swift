@@ -32,7 +32,7 @@ extension View {
 private struct NativePrimaryButtonModifier: ViewModifier {
     @Environment(\.nativeAppPalette) private var appPalette
     func body(content: Content) -> some View {
-        content.buttonStyle(.borderedProminent).tint(appPalette.buttonBlue).foregroundStyle(.white)
+        content.buttonStyle(.borderedProminent).tint(appPalette.buttonBlue)
     }
 }
 

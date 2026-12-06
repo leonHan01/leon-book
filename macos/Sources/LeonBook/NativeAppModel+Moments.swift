@@ -177,13 +177,23 @@ extension NativeAppModel {
     func beginEditingMoment(_ moment: NativeMoment) {
         guard privacyModeEnabled || !moment.isPrivate else { return }
         guard !isPublishingMoment else { return }
+        if editingMomentID == moment.id {
+            momentComposer.focusRequested.send()
+            return
+        }
+        guard !isUploadingMedia else {
+            errorMessage = NativeLocalization.text("请等媒体上传完成后再切换编辑内容。")
+            return
+        }
         if isMomentDraftDirty {
             guard confirmDiscardMomentDraft() else { return }
             discardUnreferencedMedia(momentDraft.images)
         }
         editingMomentID = moment.id
         momentDraft = concealedMomentDrafts.removeValue(forKey: moment.id) ?? editableMomentDraft(from: moment)
+        momentComposer.saveMessage = nil
         errorMessage = nil
+        momentComposer.focusRequested.send()
     }
 
     func toggleMomentTagFilter(_ tag: String) {

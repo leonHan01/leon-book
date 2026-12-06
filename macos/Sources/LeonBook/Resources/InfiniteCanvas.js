@@ -11,7 +11,7 @@
   const colorOf = value => colors[value] || (/^#[0-9a-f]{6}$/i.test(value || '') ? value : '');
   const isEditing = target => !!target?.closest('input,textarea,select,[contenteditable=true]');
   const webURL = value => { try { const url = new URL(value); return /^https?:$/.test(url.protocol) ? url.href : null; } catch { return null; } };
-  const mediaURL = (path, source = '') => `leoncanvas://media/resource?path=${encodeURIComponent(path)}&source=${encodeURIComponent(source)}`;
+  const mediaURL = (path, source = '', maxPixelSize = 0) => `leoncanvas://media/resource?path=${encodeURIComponent(path)}&source=${encodeURIComponent(source)}${maxPixelSize > 0 ? `&maxPixelSize=${maxPixelSize}` : ''}`;
   let boardID = '', doc = { nodes: [], edges: [], leonbook: { title: '', viewport: { x: 80, y: 80, zoom: 1 } } };
   let selection = new Set(), selectedEdge = null, connecting = null, gesture = null, space = false;
   let undo = [], redo = [], frame = 0, libraryKind = 'article', queryTimer, titleEditing = false, busy = false;
@@ -30,7 +30,8 @@
     $('viewport').setAttribute('aria-busy', String(value));
     $('boards').disabled = value; $('new-board').disabled = value; $('sidebar-new-board').disabled = value; $('start').disabled = value;
     updateBoardList();
-    $('viewport').style.pointerEvents = value ? 'none' : ''; $('library').style.pointerEvents = value ? 'none' : '';
+    viewport.inert = value;
+    $('library').inert = value;
     $('title').disabled = value || !boardID;
   }
   function updateBoardTitle() {
@@ -155,12 +156,20 @@
       visible.add(node.id);
       let el = elements.get(node.id);
       if (!el) { el = makeCard(node); elements.set(node.id, el); }
-      el.style.left = node.x + 'px'; el.style.top = node.y + 'px'; el.style.width = node.width + 'px'; el.style.height = node.height + 'px';
-      el.style.setProperty('--node-color', colorOf(node.color) || 'var(--border)');
+      const x = node.x + 'px', y = node.y + 'px', w = node.width + 'px', h = node.height + 'px';
+      const nodeColor = colorOf(node.color) || 'var(--border)', z = String(index);
+      if (el.style.left !== x) el.style.left = x;
+      if (el.style.top !== y) el.style.top = y;
+      if (el.style.width !== w) el.style.width = w;
+      if (el.style.height !== h) el.style.height = h;
+      if (el.dataset.lastNodeColor !== nodeColor) { el.dataset.lastNodeColor = nodeColor; el.style.setProperty('--node-color', nodeColor); }
       el.classList.toggle('selected', selection.has(node.id));
-      if (node.type === 'group') el.querySelector('.card-title').textContent = node.label || t('未命名分组');
+      if (node.type === 'group') {
+        const titleEl = el.querySelector('.card-title'), nextTitle = node.label || t('未命名分组');
+        if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+      }
       if (!el.isConnected) layer.append(el);
-      el.style.zIndex = index;
+      if (el.style.zIndex !== z) el.style.zIndex = z;
     }
     for (const [id, el] of elements) if (!visible.has(id)) { el.remove(); elements.delete(id); activated.delete(id); }
     renderEdges(); updateTools();
@@ -180,25 +189,73 @@
     const distance = Math.max(45, Math.min(260, Math.hypot(a.x - b.x, a.y - b.y) * .45));
     return `M${a.x},${a.y} C${a.x + a.dx * distance},${a.y + a.dy * distance} ${b.x + b.dx * distance},${b.y + b.dy * distance} ${b.x},${b.y}`;
   }
-  function renderEdges() {
-    svg.replaceChildren();
+  const edgeElements = new Map();
+  let edgeDefsReady = false;
+  let connectingLine = null;
+  function ensureEdgeDefs() {
+    if (edgeDefsReady && svg.firstChild?.tagName === 'defs') return;
     const defs = svgElement('defs'), marker = svgElement('marker', { id: 'arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
-    marker.append(svgElement('path', { d: 'M0,0 L10,5 L0,10 z', fill: 'context-stroke' })); defs.append(marker); svg.append(defs);
+    marker.append(svgElement('path', { d: 'M0,0 L10,5 L0,10 z', fill: 'context-stroke' }));
+    defs.append(marker); svg.prepend(defs); edgeDefsReady = true;
+  }
+  function renderEdges() {
+    ensureEdgeDefs();
     const byID = new Map(doc.nodes.map(node => [node.id, node]));
+    const minX = (-v.x - 300) / v.zoom, maxX = (viewport.clientWidth - v.x + 300) / v.zoom;
+    const minY = (-v.y - 300) / v.zoom, maxY = (viewport.clientHeight - v.y + 300) / v.zoom;
+    const visibleEdges = new Set();
     for (const edge of doc.edges) {
       const from = byID.get(edge.fromNode), to = byID.get(edge.toNode); if (!from || !to) continue;
-      const a = anchor(from, edge.fromSide || 'right'), b = anchor(to, edge.toSide || 'left'), d = curve(a, b);
-      if (Math.max(a.x,b.x) < (-v.x-300)/v.zoom || Math.min(a.x,b.x) > (viewport.clientWidth-v.x+300)/v.zoom || Math.max(a.y,b.y) < (-v.y-300)/v.zoom || Math.min(a.y,b.y) > (viewport.clientHeight-v.y+300)/v.zoom) continue;
+      const a = anchor(from, edge.fromSide || 'right'), b = anchor(to, edge.toSide || 'left');
+      if (Math.max(a.x, b.x) < minX || Math.min(a.x, b.x) > maxX || Math.max(a.y, b.y) < minY || Math.min(a.y, b.y) > maxY) continue;
+      visibleEdges.add(edge.id);
+      const d = curve(a, b);
       const stroke = edge.id === selectedEdge ? '#7d8aeb' : colorOf(edge.color) || '#9ba8bc';
-      const path = svgElement('path', { d, fill: 'none', stroke, 'stroke-width': edge.id === selectedEdge ? 3 : 2 });
-      if (edge.toEnd !== 'none') path.setAttribute('marker-end', 'url(#arrow)');
-      if (edge.fromEnd === 'arrow') path.setAttribute('marker-start', 'url(#arrow)');
-      const hit = svgElement('path', { d, class: 'edge-hit', 'data-edge': edge.id }); svg.append(path, hit);
-      if (edge.label) { const label = svgElement('text', { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 8, 'text-anchor': 'middle', 'data-edge': edge.id }); label.textContent = edge.label; svg.append(label); }
+      const width = edge.id === selectedEdge ? '3' : '2';
+      const endMarker = edge.toEnd !== 'none' ? 'url(#arrow)' : '';
+      const startMarker = edge.fromEnd === 'arrow' ? 'url(#arrow)' : '';
+      let item = edgeElements.get(edge.id);
+      if (!item) {
+        const path = svgElement('path', { fill: 'none' });
+        const hit = svgElement('path', { class: 'edge-hit', 'data-edge': edge.id });
+        item = { path, hit, label: null };
+        edgeElements.set(edge.id, item);
+        svg.append(path, hit);
+      }
+      if (item.d !== d) { item.d = d; item.path.setAttribute('d', d); item.hit.setAttribute('d', d); }
+      if (item.stroke !== stroke) { item.stroke = stroke; item.path.setAttribute('stroke', stroke); }
+      if (item.width !== width) { item.width = width; item.path.setAttribute('stroke-width', width); }
+      if (item.endMarker !== endMarker) { item.endMarker = endMarker; if (endMarker) item.path.setAttribute('marker-end', endMarker); else item.path.removeAttribute('marker-end'); }
+      if (item.startMarker !== startMarker) { item.startMarker = startMarker; if (startMarker) item.path.setAttribute('marker-start', startMarker); else item.path.removeAttribute('marker-start'); }
+      const text = edge.label || '';
+      if (text) {
+        const lx = String((a.x + b.x) / 2), ly = String((a.y + b.y) / 2 - 8);
+        if (!item.label) {
+          item.label = svgElement('text', { 'text-anchor': 'middle', 'data-edge': edge.id });
+          svg.append(item.label);
+        }
+        if (item.lx !== lx) { item.lx = lx; item.label.setAttribute('x', lx); }
+        if (item.ly !== ly) { item.ly = ly; item.label.setAttribute('y', ly); }
+        if (item.text !== text) { item.text = text; item.label.textContent = text; }
+      } else if (item.label) {
+        item.label.remove(); item.label = null; item.text = ''; item.lx = ''; item.ly = '';
+      }
+    }
+    for (const [id, item] of edgeElements) {
+      if (!visibleEdges.has(id)) { item.path.remove(); item.hit.remove(); item.label?.remove(); edgeElements.delete(id); }
     }
     if (connecting) {
       const from = byID.get(connecting.id);
-      if (from) { const a = anchor(from, connecting.side), b = connecting.point || { x: a.x + 80, y: a.y, dx: -a.dx, dy: -a.dy }; svg.append(svgElement('path', { d: curve(a, b), fill: 'none', stroke: '#7d8aeb', 'stroke-width': 2, 'stroke-dasharray': '6 5' })); }
+      if (from) {
+        const a = anchor(from, connecting.side), b = connecting.point || { x: a.x + 80, y: a.y, dx: -a.dx, dy: -a.dy };
+        if (!connectingLine) {
+          connectingLine = svgElement('path', { fill: 'none', stroke: '#7d8aeb', 'stroke-width': 2, 'stroke-dasharray': '6 5' });
+          svg.append(connectingLine);
+        }
+        connectingLine.setAttribute('d', curve(a, b));
+      } else if (connectingLine) { connectingLine.remove(); connectingLine = null; }
+    } else if (connectingLine) {
+      connectingLine.remove(); connectingLine = null;
     }
   }
   function button(label, action, title) {
@@ -283,7 +340,7 @@
   function appendMedia(body, kind, path, name) {
     const tag = kind === 'image' ? 'img' : kind === 'video' ? 'video' : kind === 'audio' ? 'audio' : null;
     if (!tag) return;
-    const media = document.createElement(tag); media.src = mediaURL(path); media.title = name || '';
+    const media = document.createElement(tag); media.src = mediaURL(path, '', tag === 'img' ? 1600 : 0); media.title = name || '';
     if (tag === 'img') { media.alt = name || t('图片'); media.loading = 'lazy'; }
     else { media.controls = true; media.preload = 'none'; }
     media.addEventListener('error', () => { const error = document.createElement('p'); error.textContent = t('媒体无法预览，请从卡片右上角打开原文件。'); error.className = 'placeholder'; media.replaceWith(error); }, { once: true });
@@ -301,7 +358,7 @@
       const el = document.createElement(node.tagName.toLowerCase());
       if (node.tagName === 'IMG') {
         const src = node.getAttribute('src') || '';
-        el.src = webURL(src) || (/^data:image\/(png|jpeg|gif|webp);base64,/i.test(src) ? src : mediaURL(src, source));
+        el.src = webURL(src) || (/^data:image\/(png|jpeg|gif|webp);base64,/i.test(src) ? src : mediaURL(src, source, 1600));
         el.alt = node.getAttribute('alt') || ''; el.loading = 'lazy';
       }
       if (node.tagName === 'A') {
@@ -345,6 +402,7 @@
     viewport.setPointerCapture(event.pointerId);
   });
   viewport.addEventListener('pointermove', event => {
+    if (!connecting && !gesture) return;
     const p = point(event);
     if (connecting) { connecting.point = { ...p, dx: -1, dy: 0 }; scheduleRender(); }
     if (!gesture) return;
@@ -391,8 +449,13 @@
   viewport.addEventListener('gesturechange', event => { event.preventDefault(); zoomTo(pinchZoom * event.scale, local(event)); }, { passive: false });
   viewport.addEventListener('gestureend', event => { event.preventDefault(); save(); }, { passive: false });
   document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !$('library').hidden && $('library').contains(event.target)) {
+      setLibraryOpen(false);
+      return;
+    }
     if (!boardID || busy || isEditing(event.target) || event.target.closest('#canvas-sidebar') || $('url-dialog').open) return;
     const cmd = event.metaKey || event.ctrlKey, key = event.key.toLowerCase();
+    if (key === ' ' && event.target.closest('button,summary,a[href]')) return;
     if (key === ' ') { event.preventDefault(); space = true; }
     else if (key === 'escape') { connecting = null; selection.clear(); selectedEdge = null; render(); }
     else if (key === 'delete' || key === 'backspace') { event.preventDefault(); removeSelection(); }
@@ -420,8 +483,21 @@
     const text = event.dataTransfer.getData('text/uri-list').split('\n').find(line => line && !line.startsWith('#')) || event.dataTransfer.getData('text/plain');
     if (text) { const url = webURL(text.trim()); addNode(url ? { type: 'link', url } : { type: 'text', text }, point(event)); }
   });
-  function showURL() { $('url-input').value = ''; $('url-dialog').showModal(); $('url-input').focus(); }
-  function requestLibrary() { $('results').classList.add('is-loading'); $('results').setAttribute('aria-busy', 'true'); $('results').textContent = t('正在搜索…'); post('library', { kind: libraryKind, query: $('search').value }); }
+  function showURL() {
+    $('url-input').value = '';
+    $('url-input').setCustomValidity('');
+    $('url-dialog').showModal();
+    $('url-input').focus();
+  }
+  function requestLibrary(delay = 0) {
+    clearTimeout(queryTimer);
+    $('results').classList.add('is-loading');
+    $('results').setAttribute('aria-busy', 'true');
+    $('results').textContent = t('正在搜索…');
+    const search = () => post('library', { kind: libraryKind, query: $('search').value });
+    if (delay) queryTimer = setTimeout(search, delay);
+    else search();
+  }
   $('new-board').onclick = $('sidebar-new-board').onclick = $('start').onclick = () => { if (busy) return; save(); setBusy(true); post('create'); };
   $('boards').onchange = () => openBoard($('boards').value);
   $('title').onfocus = () => { if (!titleEditing) checkpoint(); titleEditing = true; };
@@ -430,10 +506,21 @@
   for (const name of ['import', 'export']) $(name).onclick = () => { document.querySelector('.more').open = false; save(); post(name); };
   $('delete-board').onclick = () => { document.querySelector('.more').open = false; save(); post('delete'); };
   $('retry').onclick = () => post('retry');
-  $('show-library').onclick = () => { $('library').hidden = !$('library').hidden; if (!$('library').hidden) requestLibrary(); };
-  $('close-library').onclick = () => $('library').hidden = true;
+  function setLibraryOpen(open) {
+    $('library').hidden = !open;
+    $('show-library').setAttribute('aria-expanded', String(open));
+    clearTimeout(queryTimer);
+    if (open) {
+      requestLibrary();
+      $('search').focus();
+    } else {
+      $('show-library').focus();
+    }
+  }
+  $('show-library').onclick = () => setLibraryOpen($('library').hidden);
+  $('close-library').onclick = () => setLibraryOpen(false);
   document.querySelectorAll('[data-kind]').forEach(el => el.onclick = () => { libraryKind = el.dataset.kind; document.querySelectorAll('[data-kind]').forEach(b => b.classList.toggle('active', b === el)); requestLibrary(); });
-  $('search').oninput = () => { clearTimeout(queryTimer); queryTimer = setTimeout(requestLibrary, 180); };
+  $('search').oninput = () => requestLibrary(180);
   $('note').onclick = () => addNode({ type: 'text', text: '' }); $('link').onclick = showURL;
   $('file').onclick = () => post('attachment'); $('group').onclick = () => addNode({ type: 'group', label: t('新分组'), color: '6' });
   $('undo').onclick = () => history(-1); $('redo').onclick = () => history(1);
@@ -445,7 +532,19 @@
   $('zoom-out').onclick = () => { zoomTo(v.zoom * .8); save(); }; $('zoom-in').onclick = () => { zoomTo(v.zoom * 1.25); save(); };
   $('zoom-reset').onclick = () => { zoomTo(1); save(); }; $('fit').onclick = fit;
   $('cancel-url').onclick = () => $('url-dialog').close();
-  $('url-form').onsubmit = event => { event.preventDefault(); const url = webURL($('url-input').value); if (url) { addNode({ type: 'link', url, width: 460, height: 380 }); $('url-dialog').close(); } };
+  $('url-input').oninput = () => $('url-input').setCustomValidity('');
+  $('url-form').onsubmit = event => {
+    event.preventDefault();
+    const input = $('url-input');
+    const url = webURL(input.value);
+    if (!url) {
+      input.setCustomValidity(t('请输入以 http:// 或 https:// 开头的网页地址。'));
+      input.reportValidity();
+      return;
+    }
+    addNode({ type: 'link', url, width: 460, height: 380 });
+    $('url-dialog').close();
+  };
   new ResizeObserver(scheduleRender).observe(viewport);
   window.LeonCanvas = {
     receive(action, payload) {
@@ -471,6 +570,7 @@
       } else if (action === 'empty') {
         boardID = ''; doc.nodes = []; doc.edges = []; selection.clear(); selectedEdge = null; resetCards(); render(); $('welcome').hidden = false;
         for (const id of ['tools', 'navigation', 'hint', 'selection-tools', 'library']) $(id).hidden = true;
+        $('show-library').setAttribute('aria-expanded', 'false');
         $('title').value = ''; setBusy(false); setStatus('本地工作区');
       } else if (action === 'saved') {
         if (payload.forked) { boardID = payload.id; doc.leonbook.title = payload.title; $('title').value = payload.title; toast(t('检测到其他窗口的修改，已将本次内容另存为冲突副本。')); }
@@ -501,7 +601,16 @@
         if (el) { if (payload.title) el.querySelector('.card-title').textContent = payload.title; fillBody(node, el.querySelector('.card-body')); }
       } else if (action === 'addFile') {
         if (payload.id === boardID) addNode({ type: 'file', file: payload.file, leonbook: { kind: 'attachment', id: payload.file, title: payload.title }, width: 420, height: 340 });
-      } else if (action === 'error') { if ($('results').classList.contains('is-loading')) $('results').textContent = t('操作未完成'); $('results').classList.remove('is-loading'); $('results').setAttribute('aria-busy', 'false'); setBusy(false); setStatus('操作未完成'); $('retry').hidden = false; $('boards').value = boardID; toast(payload.message); }
+      } else if (action === 'error') {
+        if ($('results').classList.contains('is-loading')) $('results').textContent = t('操作未完成');
+        $('results').classList.remove('is-loading');
+        $('results').setAttribute('aria-busy', 'false');
+        setBusy(false);
+        setStatus('操作未完成');
+        $('retry').hidden = !payload.canRetrySave;
+        $('boards').value = boardID;
+        toast(payload.message);
+      }
     },
     // Small deterministic surface also used by the headless WebKit checks.
     snapshot: () => clone(doc), addNode, connect, fit,

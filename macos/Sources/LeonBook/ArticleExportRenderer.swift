@@ -18,13 +18,20 @@ final class ArticleExportRenderer: NSObject, WKNavigationDelegate {
         webView.navigationDelegate = self
     }
 
+    private static let cachedScript: String? = {
+        guard let scriptURL = Bundle.leonBookResources.url(forResource: "ArticleExport", withExtension: "js") else {
+            return nil
+        }
+        return try? String(contentsOf: scriptURL, encoding: .utf8)
+    }()
+
     func normalize(body: String, links: [String: String], pdf: Bool) async throws -> (html: String, references: [(value: String, token: String)]) {
         try await load(ArticleExportDocument.page(title: "", content: ""))
-        guard let scriptURL = Bundle.leonBookResources.url(forResource: "ArticleExport", withExtension: "js") else {
+        guard let script = Self.cachedScript else {
             throw ArticleExportError.renderFailed
         }
         let result = try await webView.callAsyncJavaScript(
-            String(contentsOf: scriptURL, encoding: .utf8), arguments: ["body": body, "links": links, "pdf": pdf],
+            script, arguments: ["body": body, "links": links, "pdf": pdf],
             in: nil, contentWorld: .page
         )
         guard let dictionary = result as? [String: Any], let html = dictionary["html"] as? String,

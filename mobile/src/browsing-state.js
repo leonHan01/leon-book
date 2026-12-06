@@ -23,7 +23,12 @@ export function loadBrowsingState(workspaceID) {
   };
 }
 
+export function privateBrowsingState(browsing) {
+  return { ...structuredClone(browsing), privateSession: true };
+}
+
 export function saveBrowsingState(workspaceID, browsing) {
+  if (browsing.privateSession) return;
   try {
     localStorage.setItem(storageKey(workspaceID), JSON.stringify({ ...browsing, positions: [...browsing.positions] }));
   } catch { /* Keep the current view available without persistent preferences. */ }

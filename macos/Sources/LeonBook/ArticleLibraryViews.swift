@@ -19,7 +19,7 @@ struct ArticleLibraryView: View {
         let groups = ArticleLibraryDisplayGroup.groups(articles: filteredArticles, by: .none)
 
         VStack(spacing: 0) {
-            header(articleCount: filteredArticles.count, currentLayout: currentLayout)
+            header(articles: filteredArticles, currentLayout: currentLayout)
             if !tagFilters.isEmpty {
                 ArticleLibraryTagFilterBar(model: model, filters: tagFilters)
                     .padding(.horizontal, 22)
@@ -29,12 +29,22 @@ struct ArticleLibraryView: View {
 
             if filteredArticles.isEmpty && (model.isLoading || model.isSearchingArticles || model.loadingOperations.contains(.refresh)) {
                 NativeLoadingPlaceholder(title: NativeLocalization.text("正在加载文章…"))
-            } else if filteredArticles.isEmpty {
+            } else if filteredArticles.isEmpty && model.isFilteringArticles {
                 EmptyState(
                     title: "没有匹配的文章",
-                    message: "试试其他搜索词，或者开始写一篇新文章。",
-                    actionTitle: "新文章"
-                ) { model.newArticle() }
+                    message: "试试其他筛选条件或搜索关键词。",
+                    actionTitle: "清除临时筛选",
+                    action: model.clearArticleFilters
+                )
+            } else if filteredArticles.isEmpty {
+                EmptyState(
+                    title: model.selectedArticleFolderPath == nil ? "还没有文章" : "此目录还没有文章",
+                    message: model.isMarkdownSourceReadOnly ? "添加文章到源文件夹后，它们会显示在这里。" : "写下第一篇文章，它会显示在这里。",
+                    actionTitle: model.isMarkdownSourceReadOnly ? "刷新" : "新文章"
+                ) {
+                    if model.isMarkdownSourceReadOnly { model.executeCommand(.reload) }
+                    else { model.newArticle(inFolder: model.selectedArticleFolderPath ?? "") }
+                }
             } else {
                 switch currentLayout {
                 case .list: listLayout(groups: groups)
@@ -60,7 +70,7 @@ struct ArticleLibraryView: View {
     }
 
     private func header(
-        articleCount: Int,
+        articles: [NativeArticleSummary],
         currentLayout: NativeArticleLibraryLayout
     ) -> some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -71,13 +81,13 @@ struct ArticleLibraryView: View {
                     } else {
                         Text(model.articleListTitle).font(.title2.weight(.semibold))
                     }
-                    Text(NativeLocalization.text("\(articleCount) 篇文章"))
+                    Text(NativeLocalization.text("\(articles.count) 篇文章"))
                         .font(.caption)
                         .foregroundStyle(appPalette.textSecondary)
                 }
                 Spacer()
 
-                ArticleExportButton(articles: model.filteredArticles, store: model.store)
+                ArticleExportButton(articles: articles, store: model.store)
 
                 Menu {
                     ForEach(NativeArticleLibraryLayout.allCases) { option in
@@ -95,6 +105,15 @@ struct ArticleLibraryView: View {
                 }
                 .help("切换列表、表格、卡片、看板或日历视图")
 
+                if !model.isMarkdownSourceReadOnly {
+                    Button {
+                        model.newArticle(inFolder: model.selectedArticleFolderPath ?? "")
+                    } label: {
+                        Label("新文章", nativeIcon: "plus")
+                    }
+                    .nativePrimaryButton()
+                    .disabled(!model.storageReady || model.isSaving || model.isUploadingMedia || model.isBackingUp)
+                }
             }
             .controlSize(.small)
 
@@ -228,26 +247,25 @@ private struct ArticleLibraryTableGroup: View {
 
                 ForEach(group.articles) { article in
                     HStack(spacing: 12) {
-                        ForEach(ArticleTableColumn.allCases) { column in
-                            Group {
-                                if column == .title {
-                                    Button(article.title) { model.selectSlug(article.slug) }
-                                        .buttonStyle(.plain)
-                                        .fontWeight(.medium)
-                                } else {
+                        Button { model.selectSlug(article.slug) } label: {
+                            HStack(spacing: 12) {
+                                ForEach(ArticleTableColumn.allCases) { column in
                                     Text(column.text(for: article))
+                                        .fontWeight(column == .title ? .medium : .regular)
+                                        .lineLimit(1)
+                                        .frame(width: column.width, alignment: .leading)
                                 }
                             }
-                            .lineLimit(1)
-                            .frame(width: column.width, alignment: .leading)
+                            .padding(.vertical, 7)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         ArticleLibraryBookmarkButton(
                             isBookmarked: model.isBookmarked(.article(slug: article.slug))
                         ) { model.toggleArticleBookmark(article) }
                             .frame(width: 24)
                     }
                     .font(.callout)
-                    .padding(.vertical, 7)
                     Divider()
                 }
             }
@@ -351,6 +369,7 @@ private struct ArticleLibraryListRow: View {
             Button("移动或重命名 Markdown…") {
                 model.promptToMoveArticleSource(article)
             }
+            .disabled(model.isMarkdownSourceReadOnly)
         }
     }
 }
@@ -363,16 +382,10 @@ private struct ArticleLibraryCard: View {
     let isBookmarked: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
+        Button { model.selectSlug(article.slug) } label: {
+            VStack(alignment: .leading, spacing: 11) {
                 NativeIcon.image(article.status == .published ? "doc.text.fill" : "doc.badge.ellipsis", size: 24)
                     .foregroundStyle(article.status == .published ? appPalette.accent : appPalette.textSecondary)
-                Spacer()
-                ArticleLibraryBookmarkButton(isBookmarked: isBookmarked) {
-                    model.toggleArticleBookmark(article)
-                }
-            }
-            Button { model.selectSlug(article.slug) } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(article.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
                     Group {
@@ -385,30 +398,39 @@ private struct ArticleLibraryCard: View {
                         .font(.callout).foregroundStyle(.secondary).lineLimit(3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 2)
+                HStack {
+                    Label(article.category, nativeIcon: "folder")
+                    Spacer()
+                    Text(NativeLocalization.text("\(article.wordCount) 字"))
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                if !article.tags.isEmpty {
+                    Text(article.tags.prefix(3).map { "#\($0)" }.joined(separator: "  "))
+                        .font(.caption).foregroundStyle(.tint).lineLimit(1)
+                }
             }
-            .buttonStyle(.plain)
-            Spacer(minLength: 2)
-            HStack {
-                Label(article.category, nativeIcon: "folder")
-                Spacer()
-                Text(NativeLocalization.text("\(article.wordCount) 字"))
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            if !article.tags.isEmpty {
-                Text(article.tags.prefix(3).map { "#\($0)" }.joined(separator: "  "))
-                    .font(.caption).foregroundStyle(.tint).lineLimit(1)
-            }
+            .padding(16)
+            .frame(minHeight: 180, alignment: .topLeading)
+            .contentShape(Rectangle())
         }
-        .padding(16)
-        .frame(minHeight: 180, alignment: .topLeading)
+        .buttonStyle(.plain)
         .background(appPalette.surface, in: RoundedRectangle(cornerRadius: 14))
         .overlay {
             RoundedRectangle(cornerRadius: 14).strokeBorder(Color.secondary.opacity(0.16))
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .topTrailing) {
+            ArticleLibraryBookmarkButton(isBookmarked: isBookmarked) {
+                model.toggleArticleBookmark(article)
+            }
+            .padding(16)
         }
         .contextMenu {
             Button("移动或重命名 Markdown…") {
                 model.promptToMoveArticleSource(article)
             }
+            .disabled(model.isMarkdownSourceReadOnly)
         }
     }
 }
@@ -424,6 +446,8 @@ private struct ArticleLibraryBookmarkButton: View {
         .buttonStyle(.borderless)
         .foregroundStyle(isBookmarked ? Color.accentColor : .secondary)
         .help(Text(LocalizedStringKey(isBookmarked ? "取消收藏文章" : "收藏文章")))
+        .accessibilityLabel(Text(LocalizedStringKey(isBookmarked ? "取消收藏文章" : "收藏文章")))
+        .accessibilityAddTraits(isBookmarked ? .isSelected : [])
     }
 }
 
@@ -447,6 +471,7 @@ private struct ArticleLibraryTagFilterBar: View {
                             .background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }

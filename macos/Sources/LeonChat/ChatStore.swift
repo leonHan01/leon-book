@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import CryptoKit
 
@@ -777,7 +778,14 @@ final class ChatStore: ObservableObject {
     @Published var address = ChatPreferences.defaults.string(forKey: "server") ?? "https://121.40.254.112"
     @Published var sender = ChatPreferences.defaults.string(forKey: "sender") ?? Host.current().localizedName ?? "我的 Mac"
     let deviceId: String
-    private var api: MessageAPI?
+    let connectionDidChange = PassthroughSubject<ObjectIdentifier?, Never>()
+    private var api: MessageAPI? {
+        didSet {
+            if oldValue !== api {
+                connectionDidChange.send(api.map(ObjectIdentifier.init))
+            }
+        }
+    }
     private var poller: Task<Void, Never>?
     private var directoryRefresh: Task<Void, Never>?
     private var lastDirectoryRefresh: Date?

@@ -105,10 +105,13 @@ final class TodoTests {
         let oldFocus = model.todoSession.focusRequest
         model.executeCommand(.newTodo)
         try todoExpect(model.todoSession.focusRequest != oldFocus, "new-task command must focus quick entry")
+        model.todoSession.filter = .completed
         model.todoSession.quickTitle = "  完成 TODO 模块  "
         let added = await model.addQuickTodo()
         try todoExpect(added && model.todoSession.quickTitle.isEmpty && model.todoSession.items.count == 1, "quick entry must save and clear only the submitted draft")
         guard let original = model.todoSession.items.first else { throw TodoTestFailure(description: "expected saved task") }
+        try todoExpect(model.todoSession.hiddenCreation?.id == original.id && model.todoSession.filter == .completed,
+                       "creating a task outside the filter must offer feedback and retain the chosen filter")
         let today = TodoDay.string(from: Date())
         let saved = await model.saveTodoDraft(.init(title: original.title, notes: "检查筛选、完成与重新打开", priority: .high, dueDay: today), editing: original)
         try todoExpect(saved, "task details must be editable")

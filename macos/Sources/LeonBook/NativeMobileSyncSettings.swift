@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 final class NativeMobileSyncController: ObservableObject {
-    struct Device: Decodable, Identifiable {
+    struct Device: Decodable, Identifiable, Equatable {
         let id: String
         let name: String
         let lastSeenAt: Double
@@ -136,8 +136,9 @@ final class NativeMobileSyncController: ObservableObject {
             case "invite":
                 invitation = message.invitation
             case "status":
-                devices = message.devices ?? []
-                if invitation?.expiresAt != message.expiresAt { invitation = nil }
+                let updatedDevices = message.devices ?? []
+                if devices != updatedDevices { devices = updatedDevices }
+                if let invitation, invitation.expiresAt != message.expiresAt { self.invitation = nil }
             case "error":
                 error = message.message
             default:
@@ -176,13 +177,14 @@ struct NativeMobileSyncSettings: View {
     @AppStorage("leonBook.mobileSync.port") private var port = "8765"
     @State private var availableAddresses: [String] = []
     @State private var selectedDevice: NativeMobileSyncController.Device?
+    @State private var copiedInvitation = false
 
     private var workspace: NativeMobileSyncController.Workspace {
         .init(root: model.dataRootDirectoryPath, userID: model.currentUser.id, name: model.currentUser.name)
     }
     private var ownsService: Bool { sync.workspace == workspace }
     private var validPort: Int? {
-        guard let port = Int(port), (1024...65535).contains(port) else { return nil }
+        guard let port = Int(port.trimmingCharacters(in: .whitespacesAndNewlines)), (1024...65535).contains(port) else { return nil }
         return port
     }
 
@@ -221,14 +223,18 @@ struct NativeMobileSyncSettings: View {
                     }
                     .disabled(!model.storageReady || !availableAddresses.contains(address) || validPort == nil)
                 }
+                if validPort == nil {
+                    Text("请输入 1024 至 65535 之间的端口号。").font(.caption).foregroundStyle(.secondary)
+                }
             }
             if let error = sync.error {
                 Text(error).foregroundStyle(.red)
             }
         }
         .onAppear(perform: refreshAddresses)
-        .task(id: sync.url) {
-            guard sync.url != nil else { return }
+        .onChange(of: sync.invitation?.code) { _ in copiedInvitation = false }
+        .task(id: ownsService ? sync.url : nil) {
+            guard ownsService, sync.url != nil else { return }
             while !Task.isCancelled {
                 sync.refresh()
                 try? await Task.sleep(for: .seconds(2))
@@ -277,9 +283,9 @@ struct NativeMobileSyncSettings: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("手机中打开「连接 Mac → 扫描配对码」")
                     Text("五分钟内有效，只能使用一次。").font(.caption).foregroundStyle(.secondary)
-                    Button("复制配对信息") {
+                    Button(copiedInvitation ? "已复制配对信息" : "复制配对信息") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
+                        copiedInvitation = NSPasteboard.general.setString(text, forType: .string)
                     }
                     Button("取消配对码") { sync.cancelInvitation() }
                 }

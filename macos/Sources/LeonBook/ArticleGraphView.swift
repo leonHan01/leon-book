@@ -56,50 +56,9 @@ struct ArticleGraphView: View {
                     }
                 }
 
-                HStack(spacing: 12) {
-                    TextField("筛选标题、slug、标签或别名", text: $pageState.searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 210, idealWidth: 280, maxWidth: 360)
-
-                    Picker("状态", selection: $pageState.statusFilter) {
-                        ForEach(NativeArticleGraphStatusFilter.allCases) { status in
-                            Text(LocalizedStringKey(status.title)).tag(status)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .fixedSize()
-
-                    Toggle("显示孤立节点", isOn: $pageState.includesOrphans)
-                        .toggleStyle(.checkbox)
-                        .fixedSize()
-
-                    Picker("节点上限", selection: $pageState.nodeLimit) {
-                        Text("50 节点").tag(50)
-                        Text("100 节点").tag(100)
-                        Text("200 节点").tag(200)
-                        Text("500 节点").tag(500)
-                    }
-                    .pickerStyle(.menu)
-                    .fixedSize()
-
-                    Spacer(minLength: 8)
-
-                    Button(action: pageState.zoomOut) {
-                        NativeIcon.image("minus.magnifyingglass")
-                    }
-                    .disabled(pageState.zoom <= 0.5)
-                    Slider(value: $pageState.zoom, in: 0.5...1.8, step: 0.1)
-                        .frame(width: 110)
-                    Text("\(Int((pageState.zoom * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 42, alignment: .trailing)
-                    Button(action: pageState.zoomIn) {
-                        NativeIcon.image("plus.magnifyingglass")
-                    }
-                    .disabled(pageState.zoom >= 1.8)
-                    Button("重置", action: pageState.resetView)
-                        .buttonStyle(.borderless)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { graphFilters; Spacer(minLength: 8); zoomControls }
+                    VStack(alignment: .leading, spacing: 10) { graphFilters; zoomControls }
                 }
                 .controlSize(.small)
 
@@ -159,17 +118,18 @@ struct ArticleGraphView: View {
             } else if model.articleGraph.nodes.isEmpty {
                 EmptyState(
                     title: "还没有文章可显示",
-                    message: "创建文章并使用 [[文章标题]] 建立引用后，关系图会自动更新。",
-                    actionTitle: "新文章"
+                    message: model.isMarkdownSourceReadOnly ? "添加文章到源文件夹后，它们会显示在这里。" : "创建文章并使用 [[文章标题]] 建立引用后，关系图会自动更新。",
+                    actionTitle: model.isMarkdownSourceReadOnly ? "刷新" : "新文章"
                 ) {
-                    model.newArticle()
+                    if model.isMarkdownSourceReadOnly { model.executeCommand(.reload) }
+                    else { model.newArticle() }
                 }
             } else if graph.nodes.isEmpty {
                 EmptyState(
                     title: "没有匹配的图谱节点",
                     message: "请放宽关键词或状态筛选，或重新显示孤立节点。",
                     actionTitle: "重置筛选",
-                    action: pageState.resetView
+                    action: pageState.resetFilters
                 )
             } else {
                 ScrollView([.horizontal, .vertical]) {
@@ -197,6 +157,59 @@ struct ArticleGraphView: View {
         }
         .onChange(of: graph) { _ in
             pageState.clearPathResult()
+        }
+    }
+
+    private var graphFilters: some View {
+        HStack(spacing: 10) {
+            TextField("筛选标题、slug、标签或别名", text: $pageState.searchText)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 210, idealWidth: 280, maxWidth: 360)
+
+            Picker("状态", selection: $pageState.statusFilter) {
+                ForEach(NativeArticleGraphStatusFilter.allCases) { status in
+                    Text(LocalizedStringKey(status.title)).tag(status)
+                }
+            }
+            .pickerStyle(.menu)
+            .fixedSize()
+
+            Toggle("显示孤立节点", isOn: $pageState.includesOrphans)
+                .toggleStyle(.checkbox)
+                .fixedSize()
+
+            Picker("节点上限", selection: $pageState.nodeLimit) {
+                Text("50 节点").tag(50)
+                Text("100 节点").tag(100)
+                Text("200 节点").tag(200)
+                Text("500 节点").tag(500)
+            }
+            .pickerStyle(.menu)
+            .fixedSize()
+        }
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 10) {
+            Button(action: pageState.zoomOut) {
+                NativeIcon.image("minus.magnifyingglass")
+            }
+            .accessibilityLabel("缩小")
+            .disabled(pageState.zoom <= 0.5)
+            Slider(value: $pageState.zoom, in: 0.5...1.8, step: 0.1)
+                .accessibilityLabel("缩放")
+                .frame(width: 110)
+            Text("\(Int((pageState.zoom * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 42, alignment: .trailing)
+            Button(action: pageState.zoomIn) {
+                NativeIcon.image("plus.magnifyingglass")
+            }
+            .accessibilityLabel("放大")
+            .disabled(pageState.zoom >= 1.8)
+            Button("重置", action: pageState.resetView)
+                .buttonStyle(.borderless)
         }
     }
 
@@ -324,16 +337,20 @@ private struct ArticleGraphCanvas: View {
     let highlightedPath: NativeArticleGraphPath?
     let onOpenArticle: (String) -> Void
     @State private var dragOrigins: [String: CGPoint] = [:]
+    @State private var activeDragPositions: [String: CGPoint] = [:]
     @State private var suppressOpenSlugs: Set<String> = []
 
     private static let coordinateSpaceName = "article-graph-canvas"
 
     var body: some View {
         GeometryReader { proxy in
+            let effectiveManualPositions = activeDragPositions.isEmpty
+                ? manualPositions
+                : manualPositions.merging(activeDragPositions) { _, active in active }
             let positions = ArticleGraphLayout.resolvedPositions(
                 for: graph.nodes,
                 in: proxy.size,
-                manualPositions: manualPositions
+                manualPositions: effectiveManualPositions
             )
             let highlightedEdges = Set(highlightedPath?.edges ?? [])
             let highlightedNodeSlugs = Set(highlightedPath?.nodes.map(\.slug) ?? [])
@@ -341,26 +358,26 @@ private struct ArticleGraphCanvas: View {
 
             ZStack {
                 Canvas { context, _ in
-                    for edge in graph.edges where !highlightedEdges.contains(edge) {
+                    var baseLines = Path()
+                    var baseArrows = Path()
+                    var highlightedLines = Path()
+                    var highlightedArrows = Path()
+
+                    for edge in graph.edges {
                         guard let source = positions[edge.sourceSlug],
                               let target = positions[edge.targetSlug] else {
                             continue
                         }
-                        draw(
-                            edge: edge,
-                            from: source,
-                            to: target,
-                            style: hasHighlightedPath ? .dimmed : .standard,
-                            in: &context
-                        )
-                    }
-                    for edge in graph.edges where highlightedEdges.contains(edge) {
-                        guard let source = positions[edge.sourceSlug],
-                              let target = positions[edge.targetSlug] else {
-                            continue
+                        if highlightedEdges.contains(edge) {
+                            append(edge: edge, from: source, to: target, lines: &highlightedLines, arrows: &highlightedArrows)
+                        } else {
+                            append(edge: edge, from: source, to: target, lines: &baseLines, arrows: &baseArrows)
                         }
-                        draw(edge: edge, from: source, to: target, style: .highlighted, in: &context)
                     }
+
+                    let baseStyle: ArticleGraphEdgeStyle = hasHighlightedPath ? .dimmed : .standard
+                    drawBatch(lines: baseLines, arrows: baseArrows, style: baseStyle, in: &context)
+                    drawBatch(lines: highlightedLines, arrows: highlightedArrows, style: .highlighted, in: &context)
                 }
 
                 ForEach(graph.nodes) { article in
@@ -402,7 +419,7 @@ private struct ArticleGraphCanvas: View {
                     dragOrigins[slug] = origin
                     suppressOpenSlugs.insert(slug)
                 }
-                manualPositions[slug] = ArticleGraphLayout.clampedPosition(
+                activeDragPositions[slug] = ArticleGraphLayout.clampedPosition(
                     CGPoint(
                         x: origin.x + value.translation.width,
                         y: origin.y + value.translation.height
@@ -411,6 +428,9 @@ private struct ArticleGraphCanvas: View {
                 )
             }
             .onEnded { _ in
+                if let finalPosition = activeDragPositions.removeValue(forKey: slug) {
+                    manualPositions[slug] = finalPosition
+                }
                 dragOrigins.removeValue(forKey: slug)
                 DispatchQueue.main.async {
                     suppressOpenSlugs.remove(slug)
@@ -418,13 +438,13 @@ private struct ArticleGraphCanvas: View {
             }
     }
 
-    private func draw(
-        edge: NativeArticleGraphEdge,
-        from source: CGPoint,
-        to target: CGPoint,
+    private func drawBatch(
+        lines: Path,
+        arrows: Path,
         style: ArticleGraphEdgeStyle,
         in context: inout GraphicsContext
     ) {
+        guard !lines.isEmpty || !arrows.isEmpty else { return }
         let lineColor: Color
         let lineWidth: CGFloat
         switch style {
@@ -438,13 +458,28 @@ private struct ArticleGraphCanvas: View {
             lineColor = Color.accentColor.opacity(0.95)
             lineWidth = 3
         }
+        if !lines.isEmpty {
+            context.stroke(lines, with: .color(lineColor), lineWidth: lineWidth)
+        }
+        if !arrows.isEmpty {
+            context.fill(arrows, with: .color(lineColor))
+        }
+    }
+
+    private func append(
+        edge: NativeArticleGraphEdge,
+        from source: CGPoint,
+        to target: CGPoint,
+        lines: inout Path,
+        arrows: inout Path
+    ) {
         guard edge.sourceSlug != edge.targetSlug else {
             let loopCenter = CGPoint(
                 x: source.x + ArticleGraphLayout.nodeSize.width * 0.33,
                 y: source.y - ArticleGraphLayout.nodeSize.height * 0.42
             )
             let loopRect = CGRect(x: loopCenter.x - 17, y: loopCenter.y - 17, width: 34, height: 34)
-            context.stroke(Path(ellipseIn: loopRect), with: .color(lineColor), lineWidth: lineWidth)
+            lines.addEllipse(in: loopRect)
             return
         }
 
@@ -458,27 +493,23 @@ private struct ArticleGraphCanvas: View {
         let start = CGPoint(x: source.x + direction.x * nodeOffset, y: source.y + direction.y * nodeOffset)
         let end = CGPoint(x: target.x - direction.x * nodeOffset, y: target.y - direction.y * nodeOffset)
 
-        var line = Path()
-        line.move(to: start)
-        line.addLine(to: end)
-        context.stroke(line, with: .color(lineColor), lineWidth: lineWidth)
+        lines.move(to: start)
+        lines.addLine(to: end)
 
         let arrowLength: CGFloat = 8
         let arrowHalfWidth: CGFloat = 4
         let arrowBase = CGPoint(x: end.x - direction.x * arrowLength, y: end.y - direction.y * arrowLength)
         let perpendicular = CGPoint(x: -direction.y, y: direction.x)
-        var arrow = Path()
-        arrow.move(to: end)
-        arrow.addLine(to: CGPoint(
+        arrows.move(to: end)
+        arrows.addLine(to: CGPoint(
             x: arrowBase.x + perpendicular.x * arrowHalfWidth,
             y: arrowBase.y + perpendicular.y * arrowHalfWidth
         ))
-        arrow.addLine(to: CGPoint(
+        arrows.addLine(to: CGPoint(
             x: arrowBase.x - perpendicular.x * arrowHalfWidth,
             y: arrowBase.y - perpendicular.y * arrowHalfWidth
         ))
-        arrow.closeSubpath()
-        context.fill(arrow, with: .color(lineColor))
+        arrows.closeSubpath()
     }
 
     private func pathRole(for slug: String, highlightedNodeSlugs: Set<String>) -> ArticleGraphPathNodeRole? {

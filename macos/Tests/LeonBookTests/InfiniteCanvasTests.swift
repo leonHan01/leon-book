@@ -186,7 +186,15 @@ final class InfiniteCanvasTests {
         expect(results.getAttribute('aria-busy') === 'true' && results.classList.contains('is-loading'), 'library search must show pending feedback');
         LeonCanvas.receive('library', {kind:'article', query:'', items:[]});
         expect(results.getAttribute('aria-busy') === 'false' && !results.classList.contains('is-loading'), 'library search completion must stop animating');
-        window.document.getElementById('close-library').click();
+        const searchField = window.document.getElementById('search');
+        expect(window.document.activeElement === searchField, 'opening the content panel must focus search');
+        searchField.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+        expect(window.document.getElementById('library').hidden, 'Escape must close the content panel');
+        const libraryButton = window.document.getElementById('show-library');
+        expect(window.document.activeElement === libraryButton, 'closing the panel must restore keyboard focus');
+        const space = new KeyboardEvent('keydown', {key:' ', bubbles:true, cancelable:true});
+        libraryButton.dispatchEvent(space);
+        expect(!space.defaultPrevented, 'Space must retain native button activation');
         const added = LeonCanvas.addNode({type:'text',text:'新的想法'}, {x:530,y:580});
         LeonCanvas.connect('note', added.id);
         expect(LeonCanvas.snapshot().edges.length === 2, 'connecting cards must add edge');
