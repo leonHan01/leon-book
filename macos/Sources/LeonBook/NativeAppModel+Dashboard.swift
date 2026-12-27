@@ -33,13 +33,13 @@ extension NativeAppModel {
 
     func saveDashboard(_ document: NativeDashboardDocument) async -> Bool {
         guard canEditDashboard else { return false }
-        let activeStore = store, generation = workspaceGeneration
+        let activeStore = store
         dashboardLoadGeneration += 1
         isSavingDashboard = true
-        defer { if generation == workspaceGeneration { isSavingDashboard = false } }
+        defer { if store === activeStore { isSavingDashboard = false } }
         do {
             let saved = try await activeStore.saveDashboard(document)
-            guard generation == workspaceGeneration else { return false }
+            guard store === activeStore else { return false }
             dashboard = saved
             ensureDashboardTodosLoaded()
             errorMessage = nil
@@ -47,7 +47,7 @@ extension NativeAppModel {
             NativeWorkspaceWindows.reloadDashboards(in: activeStore.rootURL, excluding: self)
             return true
         } catch {
-            guard generation == workspaceGeneration else { return false }
+            guard store === activeStore else { return false }
             errorMessage = error.localizedDescription
             return false
         }

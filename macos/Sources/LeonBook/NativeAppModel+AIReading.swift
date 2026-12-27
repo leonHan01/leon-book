@@ -15,7 +15,7 @@ extension NativeAppModel {
                 throw AIReadingError.message(NativeLocalization.text("正在保存评论，请稍后重试。"))
             }
             isSavingArticleComment = true
-            defer { if generation == workspaceGeneration { isSavingArticleComment = false } }
+            defer { if store === sourceStore { isSavingArticleComment = false } }
             let comment = try await sourceStore.createArticleComment(articleSlug: context.id, authorName: currentUser.name, text: text)
             guard generation == workspaceGeneration else { return }
             if selectedArticle?.slug == context.id { articleComments.append(comment) }
@@ -27,7 +27,7 @@ extension NativeAppModel {
                 throw AIReadingError.message(NativeLocalization.text("正在保存回答，请稍后重试。"))
             }
             isPublishingQuestionAnswer = true
-            defer { if generation == workspaceGeneration { isPublishingQuestionAnswer = false } }
+            defer { if store === sourceStore { isPublishingQuestionAnswer = false } }
             let answer = try await sourceStore.saveQuestionAnswer(questionID: context.id, body: text)
             // A successful save must not be reported as failed if a following refresh fails.
             let question = try? await sourceStore.getQuestion(id: context.id)

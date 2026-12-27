@@ -102,11 +102,16 @@
   }
   function duplicate() {
     if (!selection.size || doc.nodes.length + selection.size > 1500) return;
+    const selectedEdges = doc.edges.filter(edge => selection.has(edge.fromNode) && selection.has(edge.toNode));
+    if (doc.edges.length + selectedEdges.length > 5000) {
+      toast(t('复制后画布连线将超过 5000 条。'));
+      return;
+    }
     change(() => {
       const remap = new Map(), copies = doc.nodes.filter(node => selection.has(node.id)).map(node => {
         const copy = clone(node); copy.id = uid(); copy.x += 35; copy.y += 35; remap.set(node.id, copy.id); return copy;
       });
-      const edges = doc.edges.filter(edge => remap.has(edge.fromNode) && remap.has(edge.toNode)).map(edge => ({ ...edge, id: uid(), fromNode: remap.get(edge.fromNode), toNode: remap.get(edge.toNode) }));
+      const edges = selectedEdges.map(edge => ({ ...edge, id: uid(), fromNode: remap.get(edge.fromNode), toNode: remap.get(edge.toNode) }));
       doc.nodes.push(...copies); doc.edges.push(...edges); selection = new Set(copies.map(node => node.id));
     });
   }
@@ -584,7 +589,7 @@
         if (!payload.items.length) $('results').textContent = t('没有匹配的内容');
         for (const item of payload.items) {
           const el = button('', () => {
-            const ref = { kind: item.kind, id: item.id, title: item.title || t('微博') };
+            const ref = { kind: item.kind, id: item.id, title: item.kind === 'moment' ? t('微博') : item.title };
             addNode(item.kind === 'article' ? { type: 'file', file: item.file, leonbook: ref, width: 400, height: 440 } : { type: 'text', text: '', leonbook: ref, height: 340 });
           });
           el.className = 'result'; const title = document.createElement('strong'); title.textContent = item.title || t('微博'); const subtitle = document.createElement('span'); subtitle.textContent = item.subtitle; el.append(title, subtitle); $('results').append(el);

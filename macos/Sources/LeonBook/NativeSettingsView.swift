@@ -356,6 +356,18 @@ public struct NativeSettingsView: View {
                     }
                 }
 
+                if !model.manualBackupSnapshots.isEmpty {
+                    DisclosureGroup("其他资料库或旧版快照（\(model.manualBackupSnapshots.count)）") {
+                        Text("这些快照仅供手动恢复，不会自动清理。恢复会替换当前资料库。")
+                            .font(.caption)
+                        ForEach(model.manualBackupSnapshots.prefix(visibleSnapshotCount)) { snapshot in
+                            BackupSnapshotRow(model: model, snapshot: snapshot)
+                        }
+                        if visibleSnapshotCount < model.manualBackupSnapshots.count {
+                            Button("显示更多快照") { visibleSnapshotCount += 12 }
+                        }
+                    }
+                }
                 if !model.backupSnapshots.isEmpty {
                     DisclosureGroup("快照浏览（\(model.backupSnapshots.count)）") {
                         VStack(spacing: 8) {
@@ -372,6 +384,8 @@ public struct NativeSettingsView: View {
                         }
                         .padding(.top, 8)
                     }
+                }
+                if !model.backupSnapshots.isEmpty || !model.manualBackupSnapshots.isEmpty {
                     LabeledContent(NativeLocalization.text("校验状态")) {
                         HStack(spacing: 8) {
                             if model.isValidatingBackup { ProgressView().controlSize(.small) }

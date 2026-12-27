@@ -50,6 +50,7 @@ public struct NativeBackupSnapshot: Hashable, Identifiable, Sendable {
     public let formatVersion: Int
     public let reusedFileCount: Int
     public let isManifestReadable: Bool
+    public let libraryID: String?
 
     public var id: String { url.standardizedFileURL.path }
 }
@@ -82,11 +83,14 @@ public enum LocalBackupManager {
     public static func overview(
         source: URL,
         destination: URL
-    ) throws -> (snapshots: [NativeBackupSnapshot], estimate: NativeBackupStorageEstimate) {
+    ) throws -> (snapshots: [NativeBackupSnapshot], manualSnapshots: [NativeBackupSnapshot], estimate: NativeBackupStorageEstimate) {
         try validateDestination(source: source, destination: destination)
         let destinationURL = destination.standardizedFileURL
         try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
-        let snapshots = try listSnapshots(in: destinationURL)
+        let identity = try libraryID(at: source)
+        let available = try listSnapshots(in: destinationURL)
+        let snapshots = available.filter { identity != nil && $0.libraryID == identity }
+        let manual = available.filter { identity == nil || $0.libraryID != identity }
         let sourceFiles = try files(
             in: source.standardizedFileURL.resolvingSymlinksInPath(),
             excludingManifest: false
@@ -102,17 +106,39 @@ public enum LocalBackupManager {
             precedingRecords: records,
             destination: destinationURL
         )
-        return (snapshots, estimate)
+        return (snapshots, manual, estimate)
     }
 
     private static let lockFileName = ".leon-book.lock"
     private static let manifestFileName = "backup-manifest.json"
     private static let currentFormatVersion = 2
-    private static let temporaryPrefix = ".in-progress-"
+    private static let applicationID = "LeonBook"
+    private static let temporaryPrefix = ".leonbook-in-progress-"
     private static let restorePrefix = ".leon-book-restore-"
     private static let previousPrefix = ".leon-book-before-restore-"
     private static let restoreGenerationFile = ".leonbook-restore-generation"
     private static let checksumChunkSize = 4 * 1_024 * 1_024
+
+    private static let libraryIdentityFile = ".leonbook-backup-id"
+
+    // The marker distinguishes a replacement library at the same path. Include
+    // the canonical path so a copied workspace cannot prune its original.
+    private static func libraryID(at root: URL, create: Bool = false) throws -> String? {
+        let canonical = root.standardizedFileURL.resolvingSymlinksInPath()
+        let marker = canonical.appendingPathComponent(libraryIdentityFile)
+        if create, !FileManager.default.fileExists(atPath: marker.path) {
+            do {
+                try Data(UUID().uuidString.utf8).write(to: marker, options: .withoutOverwriting)
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {}
+        }
+        guard FileManager.default.fileExists(atPath: marker.path) else { return nil }
+        let info = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true,
+              let uuid = UUID(uuidString: try String(contentsOf: marker, encoding: .utf8)) else {
+            throw NativeBackupError.fileSystem(ModuleLocalization.text("备份资料库标识损坏"))
+        }
+        return Data(SHA256.hash(data: Data((uuid.uuidString + canonical.path).utf8))).base64EncodedString()
+    }
 
     public static func restoreGeneration(at root: URL) throws -> String {
         do {
@@ -156,10 +182,10 @@ public enum LocalBackupManager {
         let destinationURL = destination.standardizedFileURL
         try fileManager.createDirectory(at: destinationURL, withIntermediateDirectories: true)
         removeAbandonedTemporaryDirectories(in: destinationURL, using: fileManager)
-        var snapshots = try listSnapshots(in: destinationURL)
-        var removedSnapshots = shouldEnforceRetention
-            ? try enforceRetention(snapshots: &snapshots, policy: policy)
-            : []
+        guard let identity = try libraryID(at: sourceURL, create: true) else {
+            throw NativeBackupError.fileSystem(ModuleLocalization.text("无法识别备份资料库"))
+        }
+        var snapshots = try listSnapshots(in: destinationURL).filter { $0.libraryID == identity }
 
         let sourceFiles = try files(in: sourceURL, excludingManifest: false)
         let precedingSnapshot = snapshots.first
@@ -212,23 +238,23 @@ public enum LocalBackupManager {
                     && precedingFileURL.map { fileManager.fileExists(atPath: $0.path) } == true
                 let checksum: String
 
-                if canReuse, let precedingFileURL {
-                    if cloneFile(at: precedingFileURL, to: targetURL) {
-                        clonedFileCount += 1
-                    } else if (try? fileManager.linkItem(at: precedingFileURL, to: targetURL)) != nil {
-                        // Hard links are the portable incremental fallback. The app
-                        // never edits files inside a snapshot.
-                    } else if cloneFile(at: sourceFile.url, to: targetURL) {
-                        clonedFileCount += 1
-                    } else {
-                        try fileManager.copyItem(at: sourceFile.url, to: targetURL)
-                        copiedFileCount += 1
+                var reused = false
+                if canReuse, let precedingFileURL,
+                   (try? precedingFileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    let cloned = cloneFile(at: precedingFileURL, to: targetURL)
+                    if cloned || (try? fileManager.linkItem(at: precedingFileURL, to: targetURL)) != nil {
+                        if (try? sha256(of: targetURL)) == sourceChecksum {
+                            reused = true
+                            reusedFileCount += 1
+                            if cloned { clonedFileCount += 1 }
+                        } else {
+                            // A damaged previous snapshot must not prevent a fresh backup.
+                            try fileManager.removeItem(at: targetURL)
+                        }
                     }
-                    reusedFileCount += 1
-                    checksum = try sha256(of: targetURL)
-                    guard checksum == sourceChecksum else {
-                        throw NativeBackupError.fileSystem(ModuleLocalization.text("备份复用文件校验失败：\(sourceFile.relativePath)"))
-                    }
+                }
+                if reused {
+                    checksum = sourceChecksum
                 } else {
                     if cloneFile(at: sourceFile.url, to: targetURL) {
                         clonedFileCount += 1
@@ -254,6 +280,7 @@ public enum LocalBackupManager {
 
             let createdAt = Date()
             let manifest = NativeBackupManifest(
+                libraryID: identity,
                 formatVersion: currentFormatVersion,
                 createdAt: NativeBackupTimestamp.string(from: createdAt),
                 logicalSizeBytes: records.reduce(0) { $0 + $1.sizeBytes },
@@ -269,6 +296,10 @@ public enum LocalBackupManager {
                 to: temporaryURL.appendingPathComponent(manifestFileName),
                 options: .atomic
             )
+            // All copied bytes have already been checked against the source above.
+            guard try readManifest(at: temporaryURL).files == manifest.files else {
+                throw NativeBackupError.fileSystem(ModuleLocalization.text("备份完成，但无法重新读取快照清单"))
+            }
             try fileManager.moveItem(at: temporaryURL, to: finalURL)
 
             let createdSnapshot = snapshot(from: manifest, at: finalURL, manifestReadable: true)
@@ -277,18 +308,15 @@ public enum LocalBackupManager {
                 if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
                 return $0.url.lastPathComponent > $1.url.lastPathComponent
             }
-            if shouldEnforceRetention {
-                removedSnapshots.append(contentsOf: try enforceRetention(snapshots: &snapshots, policy: policy))
-            }
-            guard fileManager.fileExists(atPath: finalURL.appendingPathComponent(manifestFileName).path) else {
-                throw NativeBackupError.fileSystem(ModuleLocalization.text("备份完成，但无法重新读取快照清单"))
-            }
+            let removedSnapshots = shouldEnforceRetention
+                ? try enforceRetention(snapshots: snapshots, policy: policy, createdURL: finalURL)
+                : []
             return NativeBackupCreationResult(
                 snapshot: createdSnapshot,
                 reusedFileCount: reusedFileCount,
                 clonedFileCount: clonedFileCount,
                 copiedFileCount: copiedFileCount,
-                removedSnapshotCount: Set(removedSnapshots).count
+                removedSnapshotCount: removedSnapshots.count
             )
         } catch {
             try? fileManager.removeItem(at: temporaryURL)
@@ -308,28 +336,14 @@ public enum LocalBackupManager {
         )
 
         return children.compactMap { url -> NativeBackupSnapshot? in
-            guard !url.lastPathComponent.hasPrefix("."),
-                  (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                return nil
-            }
-            if let summary = try? readManifestSummary(at: url) {
-                return snapshot(from: summary, at: url, manifestReadable: true)
-            }
-            guard fileManager.fileExists(atPath: url.appendingPathComponent(manifestFileName).path) else {
-                return nil
-            }
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                ?? .distantPast
-            return NativeBackupSnapshot(
-                url: url,
-                createdAt: modified,
-                logicalSizeBytes: 0,
-                storedSizeBytes: 0,
-                fileCount: 0,
-                formatVersion: 0,
-                reusedFileCount: 0,
-                isManifestReadable: false
-            )
+            guard isSnapshotDirectory(url),
+                  let manifest = try? readManifest(at: url),
+                  NativeBackupTimestamp.date(from: manifest.createdAt) != nil else { return nil }
+            // Legacy snapshots remain available for manual validation and restore.
+            guard manifest.applicationID == applicationID ||
+                    (manifest.applicationID == nil && fileManager.fileExists(atPath: url.appendingPathComponent("leon-book.sqlite").path))
+            else { return nil }
+            return snapshot(from: manifest, at: url, manifestReadable: true)
         }
         .sorted {
             if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
@@ -341,16 +355,24 @@ public enum LocalBackupManager {
     public static func enforceRetention(
         in destination: URL,
         policy: NativeBackupPolicy,
-        now: Date = Date()
+        now: Date = Date(),
+        source: URL? = nil
     ) throws -> [URL] {
-        var snapshots = try listSnapshots(in: destination)
-        return try enforceRetention(snapshots: &snapshots, policy: policy, now: now)
+        let snapshots = try listSnapshots(in: destination).filter { $0.libraryID != nil }
+        if let source {
+            guard let identity = try libraryID(at: source) else { return [] }
+            return try enforceRetention(snapshots: snapshots.filter { $0.libraryID == identity }, policy: policy, now: now)
+        }
+        return try Dictionary(grouping: snapshots, by: \.libraryID).values.flatMap {
+            try enforceRetention(snapshots: $0, policy: policy, now: now)
+        }
     }
 
     private static func enforceRetention(
-        snapshots: inout [NativeBackupSnapshot],
+        snapshots: [NativeBackupSnapshot],
         policy: NativeBackupPolicy,
-        now: Date = Date()
+        now: Date = Date(),
+        createdURL: URL? = nil
     ) throws -> [URL] {
         guard snapshots.count > 1 else { return [] }
         let cutoff = Calendar(identifier: .gregorian).date(
@@ -358,21 +380,37 @@ public enum LocalBackupManager {
             value: -policy.retentionDays,
             to: now
         ) ?? .distantPast
-        var removed: [URL] = []
-        var kept: [NativeBackupSnapshot] = []
-        kept.reserveCapacity(snapshots.count)
-
-        // Always retain the newest valid snapshot. Older snapshots expire when
-        // either the age or count boundary is exceeded.
-        for (index, snapshot) in snapshots.enumerated() {
-            if index > 0 && (index >= policy.maximumSnapshotCount || snapshot.createdAt < cutoff) {
-                try FileManager.default.removeItem(at: snapshot.url)
-                removed.append(snapshot.url)
-            } else {
-                kept.append(snapshot)
-            }
+        let expired = snapshots.enumerated().compactMap { index, snapshot in
+            index >= policy.maximumSnapshotCount || snapshot.createdAt < cutoff ? snapshot : nil
         }
-        snapshots = kept
+        guard !expired.isEmpty else { return [] }
+
+        // A policy edit can run without a new backup. Never prune unless there
+        // is a verified recovery point, even when the latest manifest is readable.
+        let protectedURL: URL
+        if let createdURL {
+            _ = try validateSnapshot(at: createdURL)
+            protectedURL = createdURL
+        } else if let verified = snapshots.first(where: {
+            (try? validateSnapshot(at: $0.url).verifiedChecksums) == true
+        }) {
+            protectedURL = verified.url
+        } else {
+            return []
+        }
+
+        var removed: [URL] = []
+        for snapshot in expired where snapshot.url != protectedURL {
+            // Recheck ownership and contents immediately before recursive removal.
+            guard snapshot.libraryID != nil, isSnapshotDirectory(snapshot.url),
+                  let manifest = try? readManifest(at: snapshot.url),
+                  manifest.libraryID == snapshot.libraryID,
+                  manifest.applicationID == applicationID, manifest.formatVersion == currentFormatVersion,
+                  NativeBackupTimestamp.date(from: manifest.createdAt) == snapshot.createdAt,
+                  (try? validateSnapshot(at: snapshot.url).verifiedChecksums) == true else { continue }
+            try FileManager.default.removeItem(at: snapshot.url)
+            removed.append(snapshot.url)
+        }
         return removed
     }
 
@@ -384,7 +422,8 @@ public enum LocalBackupManager {
         let destinationURL = destination.standardizedFileURL
         try FileManager.default.createDirectory(at: destinationURL, withIntermediateDirectories: true)
         let sourceFiles = try files(in: source.standardizedFileURL.resolvingSymlinksInPath(), excludingManifest: false)
-        let precedingSnapshot = try listSnapshots(in: destinationURL).first
+        let identity = try libraryID(at: source)
+        let precedingSnapshot = try listSnapshots(in: destinationURL).first { identity != nil && $0.libraryID == identity }
         let precedingManifest = precedingSnapshot.flatMap { try? readManifest(at: $0.url) }
         let records = Dictionary(uniqueKeysWithValues: (precedingManifest?.files ?? []).map { ($0.relativePath, $0) })
         return storageEstimate(
@@ -424,7 +463,7 @@ public enum LocalBackupManager {
         let info = self.snapshot(from: manifest, at: snapshotURL, manifestReadable: true)
         let actualFiles = try files(in: snapshotURL, excludingManifest: true)
 
-        guard manifest.formatVersion >= currentFormatVersion, !manifest.files.isEmpty else {
+        if manifest.formatVersion < currentFormatVersion {
             guard actualFiles.contains(where: { $0.relativePath == "leon-book.sqlite" }) else {
                 throw NativeBackupError.fileSystem(ModuleLocalization.text("快照校验失败：旧格式快照缺少 leon-book.sqlite"))
             }
@@ -435,7 +474,12 @@ public enum LocalBackupManager {
             )
         }
 
-        let actualByPath = Dictionary(uniqueKeysWithValues: actualFiles.map { ($0.relativePath, $0) })
+        var actualByPath: [String: SourceFile] = [:]
+        for file in actualFiles {
+            guard actualByPath.updateValue(file, forKey: file.relativePath) == nil else {
+                throw NativeBackupError.fileSystem(ModuleLocalization.text("快照校验失败：文件列表与备份清单不一致"))
+            }
+        }
         let expectedPaths = Set(manifest.files.map(\.relativePath))
         guard expectedPaths.count == manifest.files.count,
               Set(actualByPath.keys) == expectedPaths else {
@@ -504,6 +548,11 @@ public enum LocalBackupManager {
                 }
             }
 
+            // Restore content without transferring backup ownership between roots.
+            if try libraryID(at: destinationURL) != nil {
+                try fileManager.copyItem(at: destinationURL.appendingPathComponent(libraryIdentityFile),
+                                         to: stagingURL.appendingPathComponent(libraryIdentityFile))
+            }
             // The generation must travel with the new library at the swap.
             try identifier.write(
                 to: stagingURL.appendingPathComponent(restoreGenerationFile), atomically: true, encoding: .utf8
@@ -537,7 +586,7 @@ private extension LocalBackupManager {
         let modificationTime: TimeInterval
     }
 
-    struct NativeBackupFileRecord: Codable {
+    struct NativeBackupFileRecord: Codable, Equatable {
         let relativePath: String
         let sizeBytes: Int64
         let allocatedSizeBytes: Int64
@@ -546,6 +595,8 @@ private extension LocalBackupManager {
     }
 
     struct NativeBackupManifest: Codable {
+        let applicationID: String?
+        let libraryID: String?
         let formatVersion: Int
         let createdAt: String
         let logicalSizeBytes: Int64
@@ -556,6 +607,7 @@ private extension LocalBackupManager {
         let files: [NativeBackupFileRecord]
 
         init(
+            libraryID: String,
             formatVersion: Int,
             createdAt: String,
             logicalSizeBytes: Int64,
@@ -565,6 +617,8 @@ private extension LocalBackupManager {
             copiedFileCount: Int,
             files: [NativeBackupFileRecord]
         ) {
+            self.applicationID = LocalBackupManager.applicationID
+            self.libraryID = libraryID
             self.formatVersion = formatVersion
             self.createdAt = createdAt
             self.logicalSizeBytes = logicalSizeBytes
@@ -577,6 +631,8 @@ private extension LocalBackupManager {
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            libraryID = try container.decodeIfPresent(String.self, forKey: .libraryID)
+            applicationID = try container.decodeIfPresent(String.self, forKey: .applicationID)
             formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
             createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
             logicalSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .logicalSizeBytes) ?? 0
@@ -608,6 +664,7 @@ private extension LocalBackupManager {
 
             for child in children {
                 guard child.lastPathComponent != lockFileName else { continue }
+                if !excludingManifest, relativeDirectory.isEmpty, child.lastPathComponent == libraryIdentityFile { continue }
                 if excludingManifest, relativeDirectory.isEmpty, child.lastPathComponent == manifestFileName {
                     continue
                 }
@@ -678,60 +735,29 @@ private extension LocalBackupManager {
             && !record.sha256.isEmpty
     }
 
-    private struct IgnoredBackupFileRecord: Decodable {}
-
-    private struct NativeBackupManifestSummary: Decodable {
-        let formatVersion: Int
-        let createdAt: String
-        let logicalSizeBytes: Int64
-        let storedSizeBytes: Int64
-        let reusedFileCount: Int
-        let fileCount: Int
-
-        private enum CodingKeys: String, CodingKey {
-            case formatVersion, createdAt, logicalSizeBytes, storedSizeBytes, reusedFileCount, files
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
-            createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
-            logicalSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .logicalSizeBytes) ?? 0
-            storedSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .storedSizeBytes) ?? 0
-            reusedFileCount = try container.decodeIfPresent(Int.self, forKey: .reusedFileCount) ?? 0
-            fileCount = (try container.decodeIfPresent([IgnoredBackupFileRecord].self, forKey: .files))?.count ?? 0
-        }
+    static func isSnapshotDirectory(_ url: URL) -> Bool {
+        guard url.lastPathComponent.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(-[0-9]+)?$"#, options: .regularExpression) != nil,
+              let directory = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              directory.isDirectory == true, directory.isSymbolicLink != true,
+              let file = try? url.appendingPathComponent(manifestFileName).resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        else { return false }
+        return file.isRegularFile == true && file.isSymbolicLink != true
     }
 
     static func readManifest(at snapshot: URL) throws -> NativeBackupManifest {
-        try JSONDecoder().decode(
+        let manifest = try JSONDecoder().decode(
             NativeBackupManifest.self,
             from: Data(contentsOf: snapshot.appendingPathComponent(manifestFileName))
         )
-    }
-
-    private static func readManifestSummary(at snapshot: URL) throws -> NativeBackupManifestSummary {
-        try JSONDecoder().decode(
-            NativeBackupManifestSummary.self,
-            from: Data(contentsOf: snapshot.appendingPathComponent(manifestFileName))
-        )
-    }
-
-    private static func snapshot(
-        from summary: NativeBackupManifestSummary,
-        at url: URL,
-        manifestReadable: Bool
-    ) -> NativeBackupSnapshot {
-        NativeBackupSnapshot(
-            url: url.standardizedFileURL,
-            createdAt: NativeBackupTimestamp.date(from: summary.createdAt) ?? .distantPast,
-            logicalSizeBytes: summary.logicalSizeBytes,
-            storedSizeBytes: summary.storedSizeBytes,
-            fileCount: summary.fileCount,
-            formatVersion: summary.formatVersion,
-            reusedFileCount: summary.reusedFileCount,
-            isManifestReadable: manifestReadable
-        )
+        var paths = Set<String>()
+        guard (1...currentFormatVersion).contains(manifest.formatVersion),
+              manifest.applicationID == nil || manifest.applicationID == applicationID,
+              manifest.formatVersion < currentFormatVersion || !manifest.files.isEmpty,
+              manifest.files.allSatisfy({ isSafeRelativePath($0.relativePath) && paths.insert($0.relativePath).inserted })
+        else {
+            throw NativeBackupError.fileSystem(ModuleLocalization.text("快照校验失败：文件列表与备份清单不一致"))
+        }
+        return manifest
     }
 
     static func snapshot(
@@ -747,7 +773,8 @@ private extension LocalBackupManager {
             fileCount: manifest.files.count,
             formatVersion: manifest.formatVersion,
             reusedFileCount: manifest.reusedFileCount,
-            isManifestReadable: manifestReadable
+            isManifestReadable: manifestReadable,
+            libraryID: manifest.libraryID
         )
     }
 
@@ -800,8 +827,11 @@ private extension LocalBackupManager {
         ) else { return }
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         for child in children where child.lastPathComponent.hasPrefix(temporaryPrefix) {
-            let modified = try? child.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            if modified == nil || modified! < cutoff { try? fileManager.removeItem(at: child) }
+            guard UUID(uuidString: String(child.lastPathComponent.dropFirst(temporaryPrefix.count))) != nil,
+                  let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            try? fileManager.removeItem(at: child)
         }
     }
 

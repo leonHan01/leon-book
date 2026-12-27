@@ -333,3 +333,24 @@ test('paired clients opt in to the private snapshot without changing legacy read
   assert.deepEqual((await talk(list)).result.items, []);
   assert.equal((await talk({ ...list, includePrivate: true })).result.items[0].slug, slug);
 });
+
+test('receipt compaction preserves the identity of a previously committed create', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'leonbook-receipts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, 'journal.sqlite');
+  let writes = 0;
+  const bridge = makeBridge({ databasePath, workspaceID, automation: async () => ({ result: { id: String(++writes) } }) });
+  const url = await listen(bridge, t);
+  const create = id => call(url, bridge.token, { action: 'push', id, method: 'todos.create', params: { title: 'once' } })
+    .then(response => response.json());
+  const original = crypto.randomUUID();
+  assert.equal((await create(original)).result.id, '1');
+  const db = new DatabaseSync(databasePath);
+  db.prepare(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<2000)
+    INSERT INTO mobile_operations(workspace,id,fingerprint,response) SELECT ?, n, 'other', '{}' FROM ids`).run(workspaceID);
+  for (let i = 0; i < 99; i++) await create(crypto.randomUUID());
+  assert.equal(db.prepare('SELECT count(*) AS n FROM mobile_operations WHERE response IS NOT NULL').get().n, 2000);
+  db.close();
+  assert.equal((await create(original)).error.code, 'write_unknown');
+  assert.equal(writes, 100);
+});

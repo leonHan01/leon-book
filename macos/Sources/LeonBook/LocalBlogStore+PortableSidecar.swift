@@ -322,6 +322,7 @@ extension LocalBlogStore {
                         .text(safeSyncID),
                     ]
                 )
+                try indexRevisionMedia(revision.snapshot, syncID: safeSyncID)
             } else {
                 _ = try insertArticleRevision(
                     draftKey: safeDraftKey,

@@ -265,7 +265,15 @@ enum MarkdownArticleSource {
             ? try RichArticleFile.render(article) : render(article, preserving: existingSource)
         let data = Data(rendered.utf8)
         do {
-            try data.write(to: url, options: .atomic)
+            if requiresMissingFile {
+                // Publish an entire new file without replacing a concurrent external write.
+                let staged = url.deletingLastPathComponent().appendingPathComponent(".leonbook-write-\(UUID().uuidString)")
+                try data.write(to: staged, options: .withoutOverwriting)
+                defer { try? fileManager.removeItem(at: staged) }
+                try fileManager.moveItem(at: staged, to: url)
+            } else {
+                try data.write(to: url, options: .atomic)
+            }
         } catch {
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法写入 \(relativePath)：\(error.localizedDescription)"))
         }

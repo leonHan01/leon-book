@@ -51,6 +51,7 @@ final class InfiniteCanvasWriter {
     let originalID: String
     var latestDocument: InfiniteCanvasDocument
     var pending: InfiniteCanvasDocument?
+    private var validationFailure: Error?
     var failure: Error?
     var task: Task<Void, Never>?
     var onSave: ((InfiniteCanvasSnapshot, Bool) -> Void)?
@@ -63,7 +64,17 @@ final class InfiniteCanvasWriter {
         latestDocument = snapshot.document
     }
 
+    func enqueueJSON(_ raw: String) throws {
+        do {
+            enqueue(try .decode(Data(raw.utf8)))
+        } catch {
+            validationFailure = error
+            throw error
+        }
+    }
+
     func enqueue(_ document: InfiniteCanvasDocument) {
+        validationFailure = nil
         if document == latestDocument && failure == nil {
             if task == nil { onSave?(snapshot, false) }
             return
@@ -87,7 +98,7 @@ final class InfiniteCanvasWriter {
                         pending?.leonbook.title = copy.leonbook.title
                         forked = true
                     }
-                    onSave?(snapshot, forked)
+                    if validationFailure == nil || forked { onSave?(snapshot, forked) }
                 } catch {
                     pending = pending ?? document
                     failure = error
@@ -100,7 +111,8 @@ final class InfiniteCanvasWriter {
     }
 
     func flush() async throws {
-        await task?.value
+        while let task { await task.value }
+        if let validationFailure { throw validationFailure }
         if let failure { throw failure }
     }
 }
@@ -235,7 +247,7 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
             if type == "save", let raw = payload["document"] as? String, let writer {
                 do {
                     guard let id = payload["id"] as? String, [writer.originalID, writer.snapshot.id].contains(id) else { return }
-                    writer.enqueue(try .decode(Data(raw.utf8)))
+                    try writer.enqueueJSON(raw)
                 } catch { send("error", ["message": error.localizedDescription]) }
                 return
             }
@@ -315,7 +327,11 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
                 let panel = NSSavePanel()
                 panel.allowedContentTypes = [UTType(filenameExtension: "canvas") ?? .json]
                 panel.nameFieldStringValue = writer.snapshot.document.leonbook.title + ".canvas"
-                if panel.runModal() == .OK, let url = panel.url { try writer.snapshot.document.encoded().write(to: url, options: .atomic) }
+                if panel.runModal() == .OK, let url = panel.url {
+                    try await writer.flush()
+                    let data = try await store.canvasExportData(writer.snapshot.document)
+                    try data.write(to: url, options: .atomic)
+                }
             case "import":
                 try await writer?.flush()
                 let panel = NSOpenPanel()

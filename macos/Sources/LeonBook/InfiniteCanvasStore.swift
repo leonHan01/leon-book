@@ -144,6 +144,10 @@ struct InfiniteCanvasSnapshot {
     var revision: String
 }
 
+// Windows have separate store actors. Serialize the version check and
+// replacement together, including moves to the trash.
+private let canvasMutationLock = NSLock()
+
 extension LocalBlogStore {
     func listCanvases() throws -> [[String: String]] {
         try prepare()
@@ -166,19 +170,23 @@ extension LocalBlogStore {
 
     func saveCanvas(id: String, document: InfiniteCanvasDocument, expectedRevision: String?) throws -> InfiniteCanvasSnapshot {
         try prepare()
+        let data = try document.encoded()
+        canvasMutationLock.lock()
+        defer { canvasMutationLock.unlock() }
         let url = try canvasURL(id: id)
         if FileManager.default.fileExists(atPath: url.path) {
             guard let expectedRevision, canvasRevision(try canvasData(at: url)) == expectedRevision else {
                 throw InfiniteCanvasError.conflict
             }
         } else if expectedRevision != nil { throw InfiniteCanvasError.conflict }
-        let data = try document.encoded()
         try data.write(to: url, options: .atomic)
         return InfiniteCanvasSnapshot(id: id, document: document, revision: canvasRevision(data))
     }
 
     func deleteCanvas(id: String, expectedRevision: String) throws {
         try prepare()
+        canvasMutationLock.lock()
+        defer { canvasMutationLock.unlock() }
         let url = try canvasURL(id: id)
         guard canvasRevision(try canvasData(at: url)) == expectedRevision else { throw InfiniteCanvasError.conflict }
         // Keep a recoverable file inside the workspace and its regular backups.
@@ -188,6 +196,41 @@ extension LocalBlogStore {
             throw InfiniteCanvasError.invalid(NativeLocalization.text("画布回收目录不能是符号链接。"))
         }
         try FileManager.default.moveItem(at: url, to: trash.appendingPathComponent("\(id)-\(UUID().uuidString).canvas"))
+    }
+
+    // Never export a cached title or path from a formerly visible reference.
+    // Keep the geometry and edge endpoints of redacted cards intact.
+    func canvasExportData(_ document: InfiniteCanvasDocument) throws -> Data {
+        try prepare()
+        var result = document
+        let database = try db()
+        for (index, node) in document.nodes.enumerated() {
+            guard var reference = node.leonbook, reference.kind != "attachment" else { continue }
+            var visible = false
+            if reference.kind == "article" {
+                try database.query("""
+                    SELECT title, source_relative_path FROM articles
+                    WHERE slug = ? AND is_private = 0 AND deleted_at IS NULL
+                    """, values: [.text(reference.id)]) { row in
+                    guard let path = row.text(at: 1), !path.isEmpty else { return }
+                    reference.title = String((row.text(at: 0) ?? "").prefix(1_000))
+                    result.nodes[index].file = "articles/" + path
+                    visible = true
+                }
+            } else if reference.kind == "moment" {
+                visible = try database.integer("SELECT 1 FROM moments WHERE id = ? AND is_private = 0 AND deleted_at IS NULL",
+                                               values: [.text(reference.id)]) == 1
+                reference.title = NativeLocalization.text("微博")
+            }
+            if visible {
+                result.nodes[index].leonbook = reference
+            } else {
+                result.nodes[index] = .init(id: node.id, type: "text", x: node.x, y: node.y,
+                                            width: node.width, height: node.height,
+                                            text: NativeLocalization.text("内容暂不可用"), color: node.color)
+            }
+        }
+        return try result.encoded()
     }
 
     /// Only workspace-owned resources are readable, including after symlink resolution.

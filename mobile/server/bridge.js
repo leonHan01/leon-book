@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { gzipSync } from 'node:zlib';
+import { receiptWriter } from './receipts.js';
 import { openAttachment } from './attachments.js';
 import { deviceRegistry } from './devices.js';
 import { operationID, readUpload } from './uploads.js';
@@ -98,6 +99,7 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
       workspace TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL,
       response TEXT, generation TEXT, PRIMARY KEY (workspace, id)
     );
+    CREATE INDEX IF NOT EXISTS mobile_receipts ON mobile_operations(workspace) WHERE response IS NOT NULL;
     BEGIN IMMEDIATE;
   `);
   if (!journal.prepare('PRAGMA table_info(mobile_operations)').all().some(column => column.name === 'generation')) {
@@ -107,18 +109,8 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
   const devices = deviceRegistry(journal, workspaceID, now);
   const insert = journal.prepare('INSERT OR IGNORE INTO mobile_operations (workspace, id, fingerprint, generation) VALUES (?, ?, ?, ?)');
   const select = journal.prepare('SELECT fingerprint, response, generation FROM mobile_operations WHERE workspace = ? AND id = ?');
-  const finish = journal.prepare('UPDATE mobile_operations SET response = ? WHERE workspace = ? AND id = ?');
+  const finish = receiptWriter(journal, workspaceID);
   const remove = journal.prepare('DELETE FROM mobile_operations WHERE workspace = ? AND id = ?');
-  const pruneOperations = journal.prepare(`
-    DELETE FROM mobile_operations
-    WHERE workspace = ? AND response IS NOT NULL
-      AND rowid < COALESCE((
-        SELECT rowid FROM mobile_operations
-        WHERE workspace = ? AND response IS NOT NULL
-        ORDER BY rowid DESC LIMIT 1 OFFSET 1999
-      ), -1)
-  `);
-  let completedPushCount = 0;
   let busy = false;
   const inFlight = new Set();
 
@@ -188,11 +180,7 @@ export function makeBridge({ databasePath, workspaceID, workspacePath, automatio
     } catch {
       result = unknown;
     }
-    finish.run(JSON.stringify(result), workspaceID, id);
-    completedPushCount += 1;
-    if (completedPushCount % 100 === 0) {
-      pruneOperations.run(workspaceID, workspaceID);
-    }
+    finish(id, result);
     return generation !== await getGeneration() ? restored : result;
   }
 

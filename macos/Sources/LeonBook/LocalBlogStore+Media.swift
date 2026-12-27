@@ -3,7 +3,7 @@ import Foundation
 extension LocalBlogStore {
     // MARK: - Media
 
-    func uploadMedia(fileURL: URL, kind: String, slug: String? = nil) async throws -> NativeUploadedMedia {
+    func uploadMedia(fileURL: URL, kind: String, slug: String? = nil, pendingPublication: Bool = false) async throws -> NativeUploadedMedia {
         try prepare()
         let writeLease = try WorkspaceStorageLifecycle.beginAsyncWrite(in: rootURL)
         defer { withExtendedLifetime(writeLease) {} }
@@ -23,6 +23,12 @@ extension LocalBlogStore {
         let extensionName = fileURL.pathExtension.isEmpty ? "bin" : fileURL.pathExtension.lowercased()
         let filename = "\(UUID().uuidString.lowercased()).\(extensionName)"
         let targetURL = targetDirectory.appendingPathComponent(filename)
+        let path = "/media/\(targetSlug)/\(filename)"
+        // Hide interactive uploads before the copy starts, even if another
+        // window scans the media directory before the first autosave.
+        if pendingPublication {
+            try db().execute("INSERT INTO media_references VALUES('upload', ?, ?)", values: [.text(path), .text(path)])
+        }
         do {
             // Large videos can take seconds to copy. Suspending on a detached
             // utility task keeps the LocalBlogStore actor responsive for reads,
@@ -43,8 +49,13 @@ extension LocalBlogStore {
             )
         } catch {
             try? FileManager.default.removeItem(at: targetURL)
+            try? clearPendingUpload(path)
             throw NativeStoreError.fileSystem(error.localizedDescription)
         }
+    }
+
+    func clearPendingUpload(_ path: String) throws {
+        try db().execute("DELETE FROM media_references WHERE owner_type = 'upload' AND owner_id = ?", values: [.text(path)])
     }
 
     public func mediaURL(
@@ -133,13 +144,14 @@ extension LocalBlogStore {
             // is being edited. Removing a module must not delete its local media.
             if normalizedURL.hasPrefix("/media/dashboard/") { continue }
             let referenceCount = try db().integer(
-                "SELECT COUNT(*) FROM media_references WHERE normalized_url = ?",
+                "SELECT COUNT(*) FROM media_references WHERE normalized_url = ? AND owner_type != 'upload'",
                 values: [.text(normalizedURL)]
             ) ?? 0
             guard referenceCount == 0, let fileURL = mediaURL(for: normalizedURL) else {
                 continue
             }
             try? FileManager.default.removeItem(at: fileURL)
+            if !FileManager.default.fileExists(atPath: fileURL.path) { try clearPendingUpload(normalizedURL) }
         }
     }
 }

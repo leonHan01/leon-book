@@ -135,6 +135,9 @@ extension NativeAppModel {
             pendingEditorMediaCleanup = []
             pendingNewArticleFolderPath = nil
             if section == .editor { section = .articles }
+        } else if isEditorDirty {
+            // The pending timer belongs to the previous visibility generation.
+            scheduleEditorAutosave()
         }
         if hidesReader {
             selectedArticle = nil

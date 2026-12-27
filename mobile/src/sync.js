@@ -232,7 +232,7 @@ export class SyncEngine {
     this.rpc = rpc;
     this.todosDisabled = false;
   }
-  async commit(next) { await this.persist(next); this.state = next; }
+  async commit(next, options) { await this.persist(next, options); this.state = next; }
   async run({ onlyOperationID } = {}) {
     const identity = await this.rpc('hello');
     if (identity.workspaceID !== this.state.pairing.workspaceID) throw new Error('Mac 工作区已变化，请检查配对信息。');
@@ -240,14 +240,21 @@ export class SyncEngine {
     if (this.state.syncGeneration && !generation) throw new Error('请升级 Mac 同步服务后再同步。');
     if (generation && generation !== this.state.syncGeneration) {
       const next = structuredClone(this.state);
-      if (next.syncGeneration || generation !== 'initial') {
+      const wasRestored = Boolean(next.syncGeneration) || generation !== 'initial';
+      if (wasRestored) {
+        // Persist invalidation together with the generation, even if this pull
+        // fails or the app closes before the first article is downloaded.
+        const pending = new Set(next.outbox.filter(op => op.kind === 'articles').map(op => op.key));
+        for (const article of next.articles) {
+          if (!pending.has(article.slug)) article.needsRefresh = true;
+        }
         for (const op of next.outbox) {
           op.error = restored;
           delete op.transferError;
         }
       }
       next.syncGeneration = generation;
-      await this.commit(next);
+      await this.commit(next, { clearAttachments: wasRestored });
     }
     const supportsContentPrivacy = identity.supportsContentPrivacy === true;
     const context = {

@@ -6,7 +6,7 @@ A native macOS workspace for writing, collecting ideas, and organizing personal 
 
 Built with **SwiftUI, AppKit, WebKit, and SQLite**. Core writing and library features run fully offline with no Node.js service, external browser, or local HTTP server required. All articles, structured records, and media stay in your chosen local data directory.
 
-[Quick start](#quick-start) · [Features](#features) · [Mobile sync](#mobile-sync) · [Chat](#chat) · [Data and backups](#data-and-backups) · [Automation](#automation) · [App commands](#app-commands) · [Development](#development)
+[Quick start](#quick-start) · [Mobile sync](#mobile-sync) · [Data and backups](#data-and-backups) · [Automation](#automation) · [Development](#development)
 
 ![LeonBook workspace overview](docs/screenshots/leonbook-dashboard-en.jpg)
 
@@ -22,6 +22,8 @@ Built with **SwiftUI, AppKit, WebKit, and SQLite**. Core writing and library fea
 ![Question and answer detail](docs/screenshots/leonbook-qna-en.jpg)
 
 </details>
+
+**Moving to another Mac?** Back up the workspace before switching folders. Transfer the database and media together, then open an article with an attachment to verify the copy.
 
 ## Quick start
 
@@ -154,7 +156,7 @@ Older Markdown content retains a compatibility read and one-way conversion path.
 
 ### Backups
 
-Choose a separate destination in **Settings → Backups**. After data changes, the default policy creates at most one automatic snapshot per hour, retains snapshots for 90 days, caps the set at 60, and keeps at least 10 GB free. These limits are configurable, and you can also back up manually.
+Choose a separate destination in **Settings → Backups**. After data changes, the default policy creates at most one automatic snapshot per hour, retains snapshots for 90 days, caps the set at 60, and keeps at least 10 GB free. These limits are configurable, and you can also back up manually. Automatic cleanup only removes verified snapshots bearing the LeonBook identifier and keeps at least one verified recovery point. Older unmarked backups and damaged snapshots require manual management and may use extra space.
 
 Snapshots include the data root and its user workspaces. Unchanged files use APFS clones when available, or reuse/copy from earlier snapshots. The app offers snapshot verification and whole-library restore, with a safety snapshot before restoration. The destination must be outside the live data directory; any legacy externally mounted article folders need separate backups. Backups are local, unencrypted files and are not uploaded automatically.
 

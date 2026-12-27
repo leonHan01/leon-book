@@ -1,2 +1,4 @@
+# Allow the placeholder through the parent build/ rule.
+!/build/
 /build/*
 !/build/.npmkeep

@@ -33,7 +33,7 @@ extension NativeAppModel {
         todoLoadGeneration += 1
         let request = todoLoadGeneration
         todoSession.isLoading = true
-        defer { if workspace == workspaceGeneration, request == todoLoadGeneration { todoSession.isLoading = false } }
+        defer { if store === activeStore, request == todoLoadGeneration { todoSession.isLoading = false } }
         let items: [TodoItem]
         do { items = try await activeStore.listTodos() }
         catch {
@@ -90,13 +90,13 @@ extension NativeAppModel {
 
     private func writeTodo(event: String, operation: (LocalBlogStore) async throws -> TodoItem) async -> Bool {
         guard authorizeFirstPartyModule(TodoFirstPartyModule.id, permission: .contentWrite, action: "修改待办"), canWriteTodos else { return false }
-        let activeStore = store, workspace = workspaceGeneration
+        let activeStore = store
         todoLoadGeneration += 1
         todoSession.isSaving = true
-        defer { if workspace == workspaceGeneration { todoSession.isSaving = false } }
+        defer { if store === activeStore { todoSession.isSaving = false } }
         do {
             let item = try await operation(activeStore)
-            guard workspace == workspaceGeneration else { return false }
+            guard store === activeStore else { return false }
             todoSession.items.removeAll { $0.id == item.id }
             if item.deletedAt == nil { todoSession.items.append(item) }
             todoSession.hiddenCreation = nil
@@ -111,13 +111,13 @@ extension NativeAppModel {
             errorMessage = nil
             do { try await reloadTodos() }
             catch { errorMessage = NativeLocalization.text("待办已保存，刷新列表失败：\(error.localizedDescription)") }
-            guard workspace == workspaceGeneration else { return true }
+            guard store === activeStore else { return true }
             recordFirstPartyModuleEvent(moduleID: TodoFirstPartyModule.id, name: event, payload: ["id": item.id])
             scheduleBackup()
             NativeWorkspaceWindows.reloadTodos(in: activeStore.rootURL, excluding: self)
             return true
         } catch {
-            guard workspace == workspaceGeneration else { return false }
+            guard store === activeStore else { return false }
             try? await reloadTodos()
             errorMessage = error.localizedDescription
             return false

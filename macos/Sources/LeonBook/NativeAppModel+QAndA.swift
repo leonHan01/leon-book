@@ -173,8 +173,9 @@ extension NativeAppModel {
         )
         guard !isBackingUp, !isPublishingQuestion else { return false }
         let workspace = workspaceGeneration
+        let publishingStore = store
         isPublishingQuestion = true
-        defer { if workspace == workspaceGeneration { isPublishingQuestion = false } }
+        defer { if store === publishingStore { isPublishingQuestion = false } }
         do {
             try FirstPartyPublicationPolicy.validate(.init(
                 kind: .question,
@@ -303,8 +304,9 @@ extension NativeAppModel {
         let workspace = workspaceGeneration
         let submittedDraft = questionAnswerDraft
         let submittedID = editingQuestionAnswerID
+        let publishingStore = store
         isPublishingQuestionAnswer = true
-        defer { if workspace == workspaceGeneration { isPublishingQuestionAnswer = false } }
+        defer { if store === publishingStore { isPublishingQuestionAnswer = false } }
         do {
             try FirstPartyPublicationPolicy.validate(.init(
                 kind: .answer,
@@ -326,8 +328,12 @@ extension NativeAppModel {
                     images: submittedDraft.images
                 )
             }
-            guard workspace == workspaceGeneration else { return true }
-            if self.selectedQuestion?.id == selectedQuestion.id, editingQuestionAnswerID == submittedID {
+            // A privacy change invalidates list requests, not a committed answer.
+            guard store === publishingStore else { return true }
+            if let hidden = concealedQuestionAnswerDrafts[selectedQuestion.id], hidden.id == submittedID {
+                concealedQuestionAnswerDrafts[selectedQuestion.id] = hidden.draft == submittedDraft
+                    ? nil : (hidden.draft, saved.id, saved.updatedAt)
+            } else if self.selectedQuestion?.id == selectedQuestion.id, editingQuestionAnswerID == submittedID {
                 if questionAnswerDraft == submittedDraft {
                     questionSession.discardAnswerDraft()
                 } else {
@@ -335,7 +341,7 @@ extension NativeAppModel {
                     editingQuestionAnswerUpdatedAt = saved.updatedAt
                 }
             }
-            await refreshPublishedQuestion(selecting: self.selectedQuestion?.id, workspace: workspace)
+            await refreshPublishedQuestion(selecting: self.selectedQuestion?.id, workspace: workspaceGeneration)
             guard workspace == workspaceGeneration else { return true }
             recordFirstPartyModuleEvent(
                 moduleID: PublishingFirstPartyModule.id,

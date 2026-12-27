@@ -494,8 +494,9 @@ extension NativeAppModel {
         momentDraft = NativeMomentDraft()
         momentComposer.saveMessage = nil
         editingMomentID = nil
-        concealedMomentDrafts = [:]
-        concealedQuestionAnswerDrafts = [:]
+        if privacyModeEnabled, let draft = concealedMomentDrafts.removeValue(forKey: "") {
+            momentDraft = draft
+        }
         searchText = ""
         momentSearchText = ""
         globalSearchText = ""

@@ -1836,6 +1836,66 @@ final class AppInteractionTests {
         }
     }
 
+    func testAnswerPublicationAndHiddenDraftIsolation() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        model.dataDirectoryPath = root.path
+        model.backupDirectoryPath = ""
+        defer { model.compatibilityExportTask?.cancel() }
+        let question = try await model.store.saveQuestion(title: "Question", body: "", tags: [])
+        model.selectedQuestion = question
+        model.questionAnswerDraft.body = "Once"
+        let (request, unblock) = await beginBlockedRequest(model) {
+            XCTAssertTrue(await model.publishQuestionAnswer())
+        }
+        XCTAssertTrue(model.isPublishingQuestionAnswer)
+        model.concealPrivateContent()
+        await unblock()
+        try await request.value
+        XCTAssertTrue(model.questionAnswerDraft.isEmpty)
+        XCTAssertFalse(await model.publishQuestionAnswer())
+        XCTAssertEqual(try await model.store.listQuestionAnswers(questionID: question.id).count, 1)
+
+        model.momentDraft = NativeMomentDraft(text: "unpublished", isPrivate: true)
+        model.selectedQuestion = question
+        model.questionAnswerDraft.body = "private answer"
+        model.concealPrivateContent(questionIDs: [question.id])
+        model.dataDirectoryPath = root.appendingPathComponent("other").path
+        XCTAssertTrue(model.concealedMomentDrafts.isEmpty && model.concealedQuestionAnswerDrafts.isEmpty)
+        model.dataDirectoryPath = root.path
+        XCTAssertEqual(model.concealedMomentDrafts[""]?.text, "unpublished")
+        XCTAssertEqual(model.concealedQuestionAnswerDrafts[question.id]?.draft.body, "private answer")
+    }
+
+    func testPrivacyChangeDuringPublicationAndAutosave() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        model.storageReady = true
+        model.isLoading = false
+        model.backupDirectoryPath = ""
+        defer {
+            model.editorAutosaveTask?.cancel()
+            model.compatibilityExportTask?.cancel()
+            model.stopMarkdownSourceMonitor()
+        }
+        model.editor.body = "Public draft"
+        model.scheduleEditorAutosave()
+        let key = model.editor.recoveryID
+        let (request, unblock) = await beginBlockedRequest(model) {
+            _ = await model.publishQuestion(title: "Question", body: "Body", tagsText: "")
+        }
+        XCTAssertTrue(model.isPublishingQuestion)
+        model.concealPrivateContent()
+        await unblock()
+        try await request.value
+        XCTAssertFalse(model.isPublishingQuestion)
+        await model.editorAutosaveTask?.value
+        let revisions = try await model.store.listArticleRevisions(articleSlug: nil, draftKey: key)
+        XCTAssertEqual(revisions.first?.snapshot.body, "Public draft")
+    }
+
     func testEditorRecoveryPendingAutosaveKeepsNewerSaveStatus() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4951,7 +5011,8 @@ final class LocalBlogStoreTests {
             body: "引用已移除"
         ))
         try await store.discardUnreferencedMedia([media])
-        XCTAssertTrue(storedURL.map { !FileManager.default.fileExists(atPath: $0.path) } == true)
+        XCTAssertTrue(storedURL.map { FileManager.default.fileExists(atPath: $0.path) } == true,
+                      "a saved revision still references the removed inline image")
     }
 
     func testArticlePropertiesAndBookmarksPersistInSQLite() async throws {
@@ -5689,6 +5750,178 @@ final class LocalBackupManagerTests {
         } catch {
             XCTFail("backup should fit while preserving the configured reserve")
         }
+    }
+}
+
+private extension LocalBlogStore {
+    func rebuildReviewIndexes() throws {
+        try db().execute("DELETE FROM metadata WHERE key IN ('article_derived_indexes_v1', 'search_acceleration_v1')")
+        try migrateArticleDerivedIndexesIfNeeded()
+        try migrateSearchAccelerationIndexesIfNeeded()
+    }
+
+    func expireReviewTrash() throws {
+        try db().execute("UPDATE articles SET delete_expires_at = '2000-01-01' WHERE deleted_at IS NOT NULL")
+        try purgeExpiredTrash()
+    }
+}
+
+final class ReviewRegressionTests {
+    func testRestoreConflictAndPurgePreserveReplacement() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        let saved = try await store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        let url = try await store.markdownSourceDirectoryURL().appendingPathComponent(saved.sourceRelativePath)
+        try await store.deleteArticle(slug: saved.slug, expectedUpdatedAt: saved.updatedAt)
+        guard let item = try await store.listTrash().first else { return XCTFail("missing trash item") }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("External".utf8).write(to: url)
+        do {
+            try await store.restoreTrash(item)
+            XCTFail("restore must not replace a new source")
+        } catch NativeStoreError.conflict {}
+        XCTAssertEqual(try await store.listTrash(), [item])
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "External")
+        try FileManager.default.removeItem(at: url)
+        try await store.restoreTrash(item)
+        _ = try await store.refreshMarkdownSources()
+        let restored = try await store.getArticle(slug: saved.slug)
+        XCTAssertEqual(restored.body, saved.body)
+        try await store.deleteArticle(slug: saved.slug, expectedUpdatedAt: restored.updatedAt)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("Replacement".utf8).write(to: url)
+        try await store.expireReviewTrash()
+        XCTAssertTrue(try await store.listTrash().isEmpty)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "Replacement")
+    }
+
+    func testLibraryRetentionIsolation() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = root.appendingPathComponent("one")
+        let b = root.appendingPathComponent("two")
+        let backups = root.appendingPathComponent("backups")
+        let policy = NativeBackupPolicy(maximumSnapshotCount: 1, minimumFreeSpaceBytes: 0)
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: a.appendingPathComponent("leon-book.sqlite"))
+        let first = try LocalBackupManager.createManagedSnapshot(source: a, destination: backups, policy: policy).snapshot
+        try FileManager.default.copyItem(at: a, to: b)
+        let second = try LocalBackupManager.createManagedSnapshot(source: b, destination: backups, policy: policy)
+        XCTAssertEqual(second.reusedFileCount, 0)
+        XCTAssertEqual(second.removedSnapshotCount, 0)
+        _ = try LocalBackupManager.enforceRetention(in: backups, policy: policy, now: .distantFuture)
+        let overview = try LocalBackupManager.overview(source: a, destination: backups)
+        XCTAssertEqual(overview.snapshots.map(\.id), [first.id])
+        XCTAssertEqual(overview.manualSnapshots.map(\.id), [second.snapshot.id])
+        try LocalBackupManager.restoreSnapshot(at: first.url, to: b, minimumFreeSpaceBytes: 0)
+        let third = try LocalBackupManager.createManagedSnapshot(source: b, destination: backups, policy: policy)
+        XCTAssertEqual(third.snapshot.libraryID, second.snapshot.libraryID)
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: first.url).verifiedChecksums)
+    }
+
+    func testRevisionMediaAndPrivateUploads() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = root.appendingPathComponent("secret.png")
+        try Data("secret".utf8).write(to: image)
+        let privacy = NativeContentPrivacy()
+        let url = root.appendingPathComponent("workspace")
+        let store = LocalBlogStore(rootURL: url, contentPrivacy: privacy)
+        let media = try await NativeMediaUpload.files([image], kind: .image, destination: .inbox, store: store)[0]
+        XCTAssertTrue(try await store.photoLibrarySnapshot().photos.isEmpty)
+        let snapshot = NativeArticleRevisionSnapshot(banner: nil, body: "draft", category: "", excerpt: "",
+            media: [media], status: .draft, tags: [], title: "Private", articleUpdatedAt: nil, isPrivate: true)
+        _ = try await store.saveArticleAutosave(draftKey: "draft1", articleSlug: nil, snapshot: snapshot)
+        await store.closeForRestore()
+        let reopened = LocalBlogStore(rootURL: url, contentPrivacy: privacy)
+        XCTAssertTrue(try await reopened.photoLibrarySnapshot().photos.isEmpty)
+        privacy.setEnabled(true)
+        XCTAssertEqual(try await reopened.photoLibrarySnapshot().photos.count, 1)
+        let first = try await reopened.saveArticle(.init(banner: nil, body: "body", category: "Notes",
+            excerpt: "", media: [media], slug: "note", status: .draft, tags: [], title: "Note", expectedUpdatedAt: nil))
+        XCTAssertEqual(first.media.first?.url, media.url)
+        privacy.setEnabled(false)
+        XCTAssertEqual(try await reopened.photoLibrarySnapshot().photos.count, 1)
+        _ = try await reopened.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: first.updatedAt, body: "removed"))
+        try await reopened.discardUnreferencedMedia([media])
+        let file = await reopened.mediaURL(for: media.url)
+        XCTAssertTrue(file.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        XCTAssertTrue(try await reopened.photoLibrarySnapshot().photos.isEmpty)
+        try await reopened.discardArticleAutosaves(draftKey: "draft1")
+        XCTAssertEqual(try await reopened.photoLibrarySnapshot().photos.count, 1)
+    }
+
+    func testBackupOwnershipAndDamagedManifests() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let source = root.appendingPathComponent("live")
+        let destination = root.appendingPathComponent("backups")
+        let foreign = destination.appendingPathComponent("2001-01-01_00-00-00")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: foreign, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: foreign.appendingPathComponent("backup-manifest.json"))
+        let file = source.appendingPathComponent("leon-book.sqlite")
+        try Data("original".utf8).write(to: file)
+        let policy = NativeBackupPolicy(minimumFreeSpaceBytes: 0)
+        let first = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: policy).snapshot
+        try Data("modified".utf8).write(to: file)
+        let second = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: policy).snapshot
+        try Data("damaged!".utf8).write(to: second.url.appendingPathComponent("leon-book.sqlite"), options: .atomic)
+        let strict = NativeBackupPolicy(maximumSnapshotCount: 1, minimumFreeSpaceBytes: 0)
+        _ = try LocalBackupManager.enforceRetention(in: destination, policy: strict, now: .distantFuture)
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: first.url).verifiedChecksums)
+        // A failed new backup must never prune the last good snapshot.
+        let link = source.appendingPathComponent("unbackable-link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertNil(try? LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: strict))
+        try fm.removeItem(at: link)
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: first.url).verifiedChecksums)
+        let manifest = second.url.appendingPathComponent("backup-manifest.json")
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as! [String: Any]
+        let files = json["files"] as! [[String: Any]]
+        json["files"] = files + files
+        try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+        XCTAssertNil(try? LocalBackupManager.validateSnapshot(at: second.url))
+        _ = try LocalBackupManager.overview(source: source, destination: destination)
+        _ = try LocalBackupManager.estimateStorage(source: source, destination: destination)
+        let latest = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: strict)
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: latest.snapshot.url).verifiedChecksums)
+        XCTAssertTrue(fm.fileExists(atPath: foreign.path))
+        XCTAssertTrue(fm.fileExists(atPath: second.url.path))
+        let latestManifest = latest.snapshot.url.appendingPathComponent("backup-manifest.json")
+        var legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: latestManifest)) as! [String: Any]
+        legacy.removeValue(forKey: "applicationID")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: latestManifest)
+        _ = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: strict)
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: latest.snapshot.url).verifiedChecksums)
+    }
+
+    func testRepeatedMediaBudget() throws {
+        var budget = ArticleExportService.MediaBudget()
+        let size = 32 * 1024 * 1024
+        try budget.consume(bytes: size, count: 7)
+        do {
+            try budget.consume(bytes: size, count: 2)
+            XCTFail("each embedded occurrence must be counted")
+        } catch ArticleExportError.oversizedHTML {}
+        try budget.consume(bytes: size)
+        XCTAssertEqual(budget.remaining, 0)
+    }
+
+    func testIndexMigrationStreamsAllKinds() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        for i in 0..<3 {
+            _ = try await store.saveArticle(article(slug: "note-\(i)", status: .published, expectedUpdatedAt: nil, body: "春天"))
+            _ = try await store.saveMoment(text: "春天", textRuns: [], images: [])
+            _ = try await store.saveQuestion(title: "春天 \(i)", body: "body", tags: [])
+        }
+        try await store.rebuildReviewIndexes()
+        XCTAssertEqual(try await store.search("春").count, 6)
+        XCTAssertEqual(try await store.listQuestions(searchText: "春").count, 3)
     }
 }
 
@@ -7160,6 +7393,15 @@ private func makeTemporaryDirectory() throws -> URL {
 struct LeonBookUnitTests {
     static func main() async {
         var tests: [(String, () async throws -> Void)] = [
+            ("ReviewRegressionTests.testLibraryRetentionIsolation", { try ReviewRegressionTests().testLibraryRetentionIsolation() }),
+            ("ReviewRegressionTests.testRevisionMediaAndPrivateUploads", { try await ReviewRegressionTests().testRevisionMediaAndPrivateUploads() }),
+            ("ReviewRegressionTests.testAnswerPublicationAndHiddenDraftIsolation", { try await AppInteractionTests().testAnswerPublicationAndHiddenDraftIsolation() }),
+            ("ReviewRegressionTests.testCanvasConcurrentEditsAndPrivacy", { try await InfiniteCanvasTests().testCanvasConcurrentEditsAndPrivacy() }),
+            ("ReviewRegressionTests.testPrivacyChangeDuringPublicationAndAutosave", { try await AppInteractionTests().testPrivacyChangeDuringPublicationAndAutosave() }),
+            ("ReviewRegressionTests.testRestoreConflictAndPurgePreserveReplacement", { try await ReviewRegressionTests().testRestoreConflictAndPurgePreserveReplacement() }),
+            ("ReviewRegressionTests.testBackupOwnershipAndDamagedManifests", { try ReviewRegressionTests().testBackupOwnershipAndDamagedManifests() }),
+            ("ReviewRegressionTests.testRepeatedMediaBudget", { try ReviewRegressionTests().testRepeatedMediaBudget() }),
+            ("ReviewRegressionTests.testIndexMigrationStreamsAllKinds", { try await ReviewRegressionTests().testIndexMigrationStreamsAllKinds() }),
             ("ContentPrivacyTests.testPrivateContentVisibilityAndPersistence", { try await ContentPrivacyTests.testPrivateContentVisibilityAndPersistence() }),
             ("ContentPrivacyTests.testReadOnlyArticlePrivacySurvivesSourceChanges", { try await ContentPrivacyTests.testReadOnlyArticlePrivacySurvivesSourceChanges() }),
             ("ContentPrivacyTests.testClosingPrivacyModeClearsOpenContentInEveryWindow", { try await ContentPrivacyTests.testClosingPrivacyModeClearsOpenContentInEveryWindow() }),

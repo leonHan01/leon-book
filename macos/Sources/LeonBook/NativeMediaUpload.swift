@@ -43,7 +43,8 @@ enum NativeMediaUpload {
                 let uploaded = try await store.uploadMedia(
                     fileURL: fileURL,
                     kind: kind.rawValue,
-                    slug: destination.directoryName
+                    slug: destination.directoryName,
+                    pendingPublication: true
                 )
                 uploadedMedia.append(uploaded.media)
             }

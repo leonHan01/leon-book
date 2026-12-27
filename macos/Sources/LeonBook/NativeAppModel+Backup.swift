@@ -56,6 +56,7 @@ extension NativeAppModel {
             backupDirectoryPath = url.standardizedFileURL.path
             backupStatus = NativeLocalization.text("正在创建首次备份…")
             backupSnapshots = []
+            manualBackupSnapshots = []
             backupStorageEstimate = nil
             backupNow()
         } catch {
@@ -76,6 +77,7 @@ extension NativeAppModel {
         lastBackupPath = ""
         backupStatus = NativeLocalization.text("未设置备份目录")
         backupSnapshots = []
+        manualBackupSnapshots = []
         backupStorageEstimate = nil
         backupValidationStatus = NativeLocalization.text("尚未校验快照")
     }
@@ -228,9 +230,10 @@ extension NativeAppModel {
         guard !backupDirectoryPath.isEmpty else { return }
         let destinationURL = URL(fileURLWithPath: backupDirectoryPath, isDirectory: true)
         let policy = backupPolicy
+        let sourceURL = URL(fileURLWithPath: dataRootDirectoryPath, isDirectory: true)
         Task {
             _ = try? await Task.detached(priority: .utility) {
-                try LocalBackupManager.enforceRetention(in: destinationURL, policy: policy)
+                try LocalBackupManager.enforceRetention(in: destinationURL, policy: policy, source: sourceURL)
             }.value
             await refreshBackupOverview()
             scheduleBackup()
@@ -251,11 +254,13 @@ extension NativeAppModel {
             presentsError: false
         ) else {
             backupSnapshots = []
+            manualBackupSnapshots = []
             backupStorageEstimate = nil
             return
         }
         guard !backupDirectoryPath.isEmpty else {
             backupSnapshots = []
+            manualBackupSnapshots = []
             backupStorageEstimate = nil
             return
         }
@@ -268,7 +273,9 @@ extension NativeAppModel {
                     destination: destinationURL
                 )
             }.value
+            guard sourceURL.path == dataRootDirectoryPath, destinationURL.path == backupDirectoryPath else { return }
             backupSnapshots = overview.snapshots
+            manualBackupSnapshots = overview.manualSnapshots
             backupStorageEstimate = overview.estimate
             lastBackupPath = overview.snapshots.first?.url.path ?? ""
         } catch {

@@ -1,5 +1,10 @@
-import DOMPurify from 'dompurify';
+import createDOMPurify from 'dompurify';
+import { keepArticleLink } from './article-links.js';
 import { inlineArticleID, inlineArticlePath } from '../shared/inline-article-images.js';
+
+// Scope the hook to the editor. Reader and attachment sanitizers stay unchanged.
+const DOMPurify = createDOMPurify(window);
+DOMPurify.addHook('uponSanitizeAttribute', keepArticleLink);
 
 const opening = '<article data-leon-format="html-v1">';
 const mediaElements = 'img, audio, video, source';
@@ -22,8 +27,14 @@ function documentFragment(fields) {
   const fragment = DOMPurify.sanitize(fields.body, {
     RETURN_DOM_FRAGMENT: true, USE_PROFILES: { html: true },
     FORBID_TAGS: ['form', 'input', 'button', 'textarea', 'select', 'style', 'iframe', 'object', 'embed', 'picture'],
-    FORBID_ATTR: ['srcset', 'poster', 'autoplay', 'contenteditable', 'tabindex', 'data-edit-source'],
+    FORBID_ATTR: ['srcset', 'poster', 'autoplay', 'contenteditable', 'tabindex', 'data-edit-source', 'data-edit-link'],
   });
+  for (const link of fragment.querySelectorAll('a[href]')) {
+    const href = link.getAttribute('href');
+    if (!/^leonbook:/i.test(href)) continue;
+    link.dataset.editLink = href;
+    link.removeAttribute('href');
+  }
   for (const node of fragment.querySelectorAll('[style]')) {
     const styles = safeStyles.map(name => [name, node.style.getPropertyValue(name)]);
     node.removeAttribute('style');
@@ -149,6 +160,10 @@ export function createArticleRichEditor(initial, { chooseImages, onChange, resol
 
   function serialize() {
     const copy = surface.cloneNode(true);
+    for (const link of copy.querySelectorAll('a[data-edit-link]')) {
+      link.setAttribute('href', link.dataset.editLink);
+      delete link.dataset.editLink;
+    }
     for (const node of copy.querySelectorAll(mediaElements)) {
       const source = node.dataset.editSource;
       delete node.dataset.editSource;

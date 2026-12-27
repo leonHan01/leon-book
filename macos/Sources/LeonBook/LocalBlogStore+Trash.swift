@@ -64,36 +64,30 @@ extension LocalBlogStore {
         switch item.kind {
         case .article:
             try requireWritableArticleSource()
-            guard let restoring = try storedArticle(withSlug: safeKey, includingDeleted: true),
-                  permitsContent(isPrivate: restoring.isPrivate) else {
-                throw NativeStoreError.notFound
-            }
-            try db().transaction {
-                try db().execute(
-                    "UPDATE articles SET deleted_at = NULL, delete_expires_at = NULL WHERE slug = ? AND deleted_at IS NOT NULL",
-                    values: [.text(safeKey)]
-                )
-                try db().execute(
-                    "DELETE FROM article_link_references WHERE source_slug = ?",
-                    values: [.text(safeKey)]
-                )
-                try insertArticleLinkReferences(
-                    sourceSlug: safeKey,
-                    body: restoring.body,
-                    into: db()
-                )
-                try replaceArticleFilterIndexes(restoring, isActive: true, in: db())
-                try replaceShortSearchDocument(
-                    type: "article",
-                    id: restoring.slug,
-                    source: articleSearchSource(restoring),
-                    isActive: true,
-                    in: db()
-                )
+            let database = try db()
+            var written: (file: MarkdownArticleSource.FileSnapshot, hash: String)?
+            do {
+                try database.transaction {
+                    guard let restoring = try storedArticle(withSlug: safeKey, includingDeleted: true),
+                          permitsContent(isPrivate: restoring.isPrivate),
+                          try database.text("SELECT deleted_at FROM articles WHERE slug = ?", values: [.text(safeKey)]) == item.deletedAt
+                    else { throw NativeStoreError.conflict }
+
+                    let file = try MarkdownArticleSource.snapshot(relativePath: restoring.sourceRelativePath, in: articlesURL)
+                    guard file.data == nil else { throw NativeStoreError.conflict }
+                    let record = try MarkdownArticleSource.write(
+                        restoring, relativePath: restoring.sourceRelativePath, in: articlesURL, requiresMissingFile: true
+                    )
+                    written = (file, record.contentHash)
+                    try insertArticle(applyingSourceRecord(record, to: restoring), into: database)
+                }
+            } catch {
+                if let written { try written.file.restore(replacingContentHash: written.hash) }
+                throw error
             }
             do {
                 if let restored = try storedArticle(withSlug: safeKey) {
-                    try writeArticleSidecars(restored)
+                    try writeArticleJSONSidecars(restored)
                 }
                 try rebuildIndex()
                 try writeTrashBackup()
@@ -131,12 +125,11 @@ extension LocalBlogStore {
         switch item.kind {
         case .article:
             try requireWritableArticleSource()
-            guard let article = try storedArticle(withSlug: safeKey, includingDeleted: true),
-                  try db().text("SELECT deleted_at FROM articles WHERE slug = ? AND \(contentVisibility())", values: [.text(safeKey)]) != nil else {
-                throw NativeStoreError.notFound
-            }
-            try MarkdownArticleSource.remove(relativePath: article.sourceRelativePath, in: articlesURL)
             try db().transaction {
+                guard try db().text(
+                    "SELECT deleted_at FROM articles WHERE slug = ? AND \(contentVisibility())",
+                    values: [.text(safeKey)]
+                ) == item.deletedAt else { throw NativeStoreError.notFound }
                 try db().execute("DELETE FROM articles WHERE slug = ? AND deleted_at IS NOT NULL", values: [.text(safeKey)])
                 try db().execute(
                     "DELETE FROM article_revisions WHERE article_slug = ? OR draft_key = ?",
@@ -160,13 +153,13 @@ extension LocalBlogStore {
 
     func emptyTrash() throws {
         try prepare()
-        var articlesToDelete: [(slug: String, sourcePath: String)] = []
+        var articlesToDelete: [String] = []
         var momentsToDelete: [(id: String, images: [NativeMedia])] = []
         let visibility = contentVisibility()
 
-        try db().query("SELECT slug, source_relative_path FROM articles WHERE deleted_at IS NOT NULL AND \(visibility)") { row in
+        try db().query("SELECT slug FROM articles WHERE deleted_at IS NOT NULL AND \(visibility)") { row in
             if let slug = row.text(at: 0) {
-                articlesToDelete.append((slug, row.text(at: 1) ?? "\(slug).md"))
+                articlesToDelete.append(slug)
             }
         }
         try db().query("SELECT id, images_json FROM moments WHERE deleted_at IS NOT NULL AND \(visibility)") { row in
@@ -177,15 +170,15 @@ extension LocalBlogStore {
         try db().transaction {
             try db().execute("DELETE FROM articles WHERE deleted_at IS NOT NULL AND \(visibility)")
             try db().execute("DELETE FROM moments WHERE deleted_at IS NOT NULL AND \(visibility)")
-            for article in articlesToDelete {
+            for slug in articlesToDelete {
                 try db().execute(
                     "DELETE FROM article_revisions WHERE article_slug = ? OR draft_key = ?",
-                    values: [.text(article.slug), .text(article.slug)]
+                    values: [.text(slug), .text(slug)]
                 )
             }
         }
-        for article in articlesToDelete {
-            removeArticleFiles(for: article.slug, sourceRelativePath: article.sourcePath)
+        for slug in articlesToDelete {
+            removeArticleFiles(for: slug)
         }
         for moment in momentsToDelete {
             try removeUnreferencedMomentImages(moment.images, includingDeleted: true)
@@ -197,15 +190,15 @@ extension LocalBlogStore {
 
     func purgeExpiredTrash() throws {
         let now = timestamp(from: Date())
-        var articlesToDelete: [(slug: String, sourcePath: String)] = []
+        var articlesToDelete: [String] = []
         var momentsToDelete: [(id: String, images: [NativeMedia])] = []
 
         try db().query(
-            "SELECT slug, source_relative_path FROM articles WHERE deleted_at IS NOT NULL AND delete_expires_at <= ?",
+            "SELECT slug FROM articles WHERE deleted_at IS NOT NULL AND delete_expires_at <= ?",
             values: [.text(now)]
         ) { row in
             if let slug = row.text(at: 0) {
-                articlesToDelete.append((slug, row.text(at: 1) ?? "\(slug).md"))
+                articlesToDelete.append(slug)
             }
         }
         try db().query(
@@ -226,15 +219,15 @@ extension LocalBlogStore {
                 "DELETE FROM moments WHERE deleted_at IS NOT NULL AND delete_expires_at <= ?",
                 values: [.text(now)]
             )
-            for article in articlesToDelete {
+            for slug in articlesToDelete {
                 try db().execute(
                     "DELETE FROM article_revisions WHERE article_slug = ? OR draft_key = ?",
-                    values: [.text(article.slug), .text(article.slug)]
+                    values: [.text(slug), .text(slug)]
                 )
             }
         }
-        for article in articlesToDelete {
-            removeArticleFiles(for: article.slug, sourceRelativePath: article.sourcePath)
+        for slug in articlesToDelete {
+            removeArticleFiles(for: slug)
         }
         for moment in momentsToDelete {
             try removeUnreferencedMomentImages(moment.images, includingDeleted: true)

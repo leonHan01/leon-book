@@ -25,7 +25,7 @@ final class ArticleExportRenderer: NSObject, WKNavigationDelegate {
         return try? String(contentsOf: scriptURL, encoding: .utf8)
     }()
 
-    func normalize(body: String, links: [String: String], pdf: Bool) async throws -> (html: String, references: [(value: String, token: String)]) {
+    func normalize(body: String, links: [String: String], pdf: Bool) async throws -> (html: String, references: [(value: String, token: String, count: Int)], inlineBytes: Int) {
         try await load(ArticleExportDocument.page(title: "", content: ""))
         guard let script = Self.cachedScript else {
             throw ArticleExportError.renderFailed
@@ -35,11 +35,13 @@ final class ArticleExportRenderer: NSObject, WKNavigationDelegate {
             in: nil, contentWorld: .page
         )
         guard let dictionary = result as? [String: Any], let html = dictionary["html"] as? String,
-              let references = dictionary["references"] as? [[String: String]] else { throw ArticleExportError.renderFailed }
-        return (html, references.compactMap { entry in
-            guard let value = entry["value"], let token = entry["token"] else { return nil }
-            return (value, token)
-        })
+              let inlineBytes = dictionary["inlineBytes"] as? Int,
+              let references = dictionary["references"] as? [[String: Any]] else { throw ArticleExportError.renderFailed }
+        return (html, try references.map { entry in
+            guard let value = entry["value"] as? String, let token = entry["token"] as? String,
+                  let count = entry["count"] as? Int, count > 0 else { throw ArticleExportError.renderFailed }
+            return (value, token, count)
+        }, inlineBytes)
     }
 
     func writePDF(html: String, to url: URL) async throws {

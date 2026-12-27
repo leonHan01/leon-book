@@ -29,8 +29,19 @@ public final class NativeAppModel: ObservableObject {
     @Published public internal(set) var privacyModeEnabled: Bool
     @Published var privacyPresentationRevision = UUID()
     var privacyReloadTask: Task<Void, Never>?
-    var concealedMomentDrafts: [String: NativeMomentDraft] = [:]
-    var concealedQuestionAnswerDrafts: [String: (draft: NativeQuestionAnswerDraft, id: String?, updatedAt: String?)] = [:]
+    typealias ConcealedAnswer = (draft: NativeQuestionAnswerDraft, id: String?, updatedAt: String?)
+    // Hidden drafts belong to this window and workspace, even when the
+    // visible composer is empty at the time of a user switch.
+    private var momentDraftsByWorkspace: [String: [String: NativeMomentDraft]] = [:]
+    private var answerDraftsByWorkspace: [String: [String: ConcealedAnswer]] = [:]
+    var concealedMomentDrafts: [String: NativeMomentDraft] {
+        get { momentDraftsByWorkspace[dataDirectoryPath] ?? [:] }
+        set { momentDraftsByWorkspace[dataDirectoryPath] = newValue.isEmpty ? nil : newValue }
+    }
+    var concealedQuestionAnswerDrafts: [String: ConcealedAnswer] {
+        get { answerDraftsByWorkspace[dataDirectoryPath] ?? [:] }
+        set { answerDraftsByWorkspace[dataDirectoryPath] = newValue.isEmpty ? nil : newValue }
+    }
     public var commandRegistry: NativeCommandRegistry {
         NativeCommandRegistry(
             definitions: NativeCommandRegistry.builtIn.definitions.filter {
@@ -234,6 +245,7 @@ public final class NativeAppModel: ObservableObject {
     @Published var isBackingUp = false
     @Published var backupPolicy = LocalBlogStore.savedBackupPolicy
     @Published var backupSnapshots: [NativeBackupSnapshot] = []
+    @Published var manualBackupSnapshots: [NativeBackupSnapshot] = []
     @Published var backupStorageEstimate: NativeBackupStorageEstimate?
     @Published var isValidatingBackup = false
     @Published var isRestoringBackup = false

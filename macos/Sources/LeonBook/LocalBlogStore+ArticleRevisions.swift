@@ -10,6 +10,16 @@ extension LocalBlogStore {
         at date: Date = Date()
     ) throws -> NativeArticleRevision {
         try prepare()
+        var saved: NativeArticleRevision?
+        try db().transaction {
+            saved = try writeAutosave(draftKey: draftKey, articleSlug: articleSlug, snapshot: snapshot, at: date)
+        }
+        guard let saved else { throw NativeStoreError.notFound }
+        return saved
+    }
+
+    private func writeAutosave(draftKey: String, articleSlug: String?, snapshot: NativeArticleRevisionSnapshot,
+                               at date: Date) throws -> NativeArticleRevision {
         let safeDraftKey = try requireSafeSegment(draftKey, label: "自动保存标识")
         let safeArticleSlug = try articleSlug.map { try requireSafeSegment($0, label: "文章 slug") }
         let timestamp = self.timestamp(from: date)
@@ -35,6 +45,7 @@ extension LocalBlogStore {
                     .integer(latest.id),
                 ]
             )
+            try indexRevisionMedia(snapshot, syncID: latest.syncID)
             return NativeArticleRevision(
                 id: latest.id,
                 syncID: latest.syncID,
@@ -314,6 +325,7 @@ extension LocalBlogStore {
         guard let id = try db().integer("SELECT last_insert_rowid()") else {
             throw NativeStoreError.fileSystem(NativeLocalization.text("SQLite：无法读取文章版本编号"))
         }
+        try indexRevisionMedia(snapshot, syncID: syncID)
         return NativeArticleRevision(
             id: id,
             syncID: syncID,

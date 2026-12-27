@@ -87,34 +87,28 @@ extension LocalBlogStore {
         )
         guard version != "links-mentions-v3-rowid" else { return }
 
-        var documents: [(rowid: Int, slug: String, body: String, searchBody: String)] = []
-        try database.query(
-            "SELECT rowid, slug, body, COALESCE(search_body, body) FROM articles WHERE deleted_at IS NULL ORDER BY slug"
-        ) { row in
-            guard let rowid = row.integer(at: 0),
-                  let slug = row.text(at: 1),
-                  let body = row.text(at: 2),
-                  let searchBody = row.text(at: 3) else {
-                throw NativeStoreError.fileSystem(NativeLocalization.text("SQLite：文章派生索引迁移记录不完整"))
-            }
-            documents.append((rowid, slug, body, searchBody))
-        }
-
         try database.transaction {
             try database.execute("DELETE FROM article_link_references")
             try database.execute("DELETE FROM article_mention_search")
-            for document in documents {
+            // Only derived tables are written while the source cursor is open.
+            try database.query(
+                "SELECT rowid, slug, body, COALESCE(search_body, body) FROM articles WHERE deleted_at IS NULL"
+            ) { row in
+                guard let rowid = row.integer(at: 0), let slug = row.text(at: 1),
+                      let body = row.text(at: 2), let searchBody = row.text(at: 3) else {
+                    throw NativeStoreError.fileSystem(NativeLocalization.text("SQLite：文章派生索引迁移记录不完整"))
+                }
                 try insertArticleLinkReferences(
-                    sourceSlug: document.slug,
-                    body: document.body,
+                    sourceSlug: slug,
+                    body: body,
                     into: database
                 )
-                let indexedBody = RichArticleDocument.isHTML(document.searchBody)
-                    ? RichArticleDocument.plainText(document.body)
-                    : document.searchBody
+                let indexedBody = RichArticleDocument.isHTML(searchBody)
+                    ? RichArticleDocument.plainText(body)
+                    : searchBody
                 try database.execute(
                     "INSERT INTO article_mention_search(rowid, source_slug, body) VALUES(?, ?, ?)",
-                    values: [.integer(document.rowid), .text(document.slug), .text(indexedBody)]
+                    values: [.integer(rowid), .text(slug), .text(indexedBody)]
                 )
             }
             try database.execute("""
@@ -131,23 +125,13 @@ extension LocalBlogStore {
         )
         guard version != "normalized-short-v4-rowid" else { return }
 
-        let articles = try allArticles()
-        let moments = try allMoments()
-        var questions: [(id: String, title: String, body: String, tags: [String])] = []
-        try database.query("SELECT id, title, body, tags_json FROM questions") { row in
-            guard let id = row.text(at: 0),
-                  let title = row.text(at: 1),
-                  let body = row.text(at: 2),
-                  let tagsJSON = row.text(at: 3) else { return }
-            let tags: [String] = (try? decode(tagsJSON)) ?? []
-            questions.append((id, title, body, tags))
-        }
         try database.transaction {
             try database.execute("DELETE FROM article_tags")
             try database.execute("DELETE FROM article_properties")
             try database.execute("DELETE FROM moment_tags")
             try database.execute("DELETE FROM content_short_search")
-            for article in articles {
+            try database.query(articleSelect + " WHERE deleted_at IS NULL") { row in
+                let article = try decodeArticle(row)
                 try replaceArticleFilterIndexes(article, isActive: true, in: database)
                 try replaceShortSearchDocument(
                     type: "article",
@@ -157,7 +141,8 @@ extension LocalBlogStore {
                     in: database
                 )
             }
-            for moment in moments {
+            try database.query(momentSelect + " WHERE deleted_at IS NULL") { row in
+                let moment = try decodeMoment(row)
                 try replaceMomentFilterIndexes(moment, isActive: true, in: database)
                 try replaceShortSearchDocument(
                     type: "moment",
@@ -167,11 +152,14 @@ extension LocalBlogStore {
                     in: database
                 )
             }
-            for question in questions {
+            try database.query("SELECT id, title, body, tags_json FROM questions") { row in
+                guard let id = row.text(at: 0), let title = row.text(at: 1),
+                      let body = row.text(at: 2), let tagsJSON = row.text(at: 3) else { return }
+                let tags: [String] = (try? decode(tagsJSON)) ?? []
                 try replaceShortSearchDocument(
                     type: "question",
-                    id: question.id,
-                    source: [question.title, question.body, question.tags.joined(separator: " ")],
+                    id: id,
+                    source: [title, body, tags.joined(separator: " ")],
                     isActive: true,
                     in: database
                 )
@@ -187,7 +175,7 @@ extension LocalBlogStore {
         let database = try db()
         guard try database.text(
             "SELECT value FROM metadata WHERE key = 'media_references_v1'"
-        ) != "done" else { return }
+        ) != "with-revisions" else { return }
 
         var owners: [(type: String, id: String, urls: [String])] = []
         try database.query("SELECT slug, body, banner_json, media_json FROM articles") { row in
@@ -216,7 +204,18 @@ extension LocalBlogStore {
         }
 
         try database.transaction {
-            try database.execute("DELETE FROM media_references")
+            try database.execute("DELETE FROM media_references WHERE owner_type != 'upload'")
+            // Backfill one snapshot at a time, without retaining every historic body.
+            try database.query("SELECT sync_id, snapshot_json FROM article_revisions") { row in
+                guard let id = row.text(at: 0), let json = row.text(at: 1) else { return }
+                if let snapshot: NativeArticleRevisionSnapshot = try? decode(json) {
+                    try indexRevisionMedia(snapshot, syncID: id)
+                } else {
+                    let text = json.replacingOccurrences(of: "\\/", with: "/")
+                    try replaceMediaReferences(ownerType: "revision", ownerID: id,
+                                               urls: embeddedMediaURLs(in: text), in: database)
+                }
+            }
             for owner in owners {
                 try replaceMediaReferences(
                     ownerType: owner.type,
@@ -227,9 +226,14 @@ extension LocalBlogStore {
             }
             try database.execute("""
             INSERT OR REPLACE INTO metadata(key, value)
-            VALUES('media_references_v1', 'done')
+            VALUES('media_references_v1', 'with-revisions')
             """)
         }
+    }
+
+    func indexRevisionMedia(_ snapshot: NativeArticleRevisionSnapshot, syncID: String) throws {
+        let urls = snapshot.media.map(\.url) + (snapshot.banner.map { [$0.url] } ?? []) + embeddedMediaURLs(in: snapshot.body)
+        try replaceMediaReferences(ownerType: "revision", ownerID: syncID, urls: urls, in: db())
     }
 
     func replaceMediaReferences(
@@ -244,6 +248,10 @@ extension LocalBlogStore {
         )
         let normalizedURLs = Set(urls.map(normalizeMediaURL).filter { $0.hasPrefix("/media/") })
         for url in normalizedURLs {
+            if ownerType != "revision" {
+                try database.execute("DELETE FROM media_references WHERE owner_type = 'upload' AND normalized_url = ?",
+                                     values: [.text(url)])
+            }
             try database.execute("""
             INSERT INTO media_references(owner_type, owner_id, normalized_url)
             VALUES(?, ?, ?)

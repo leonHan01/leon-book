@@ -380,6 +380,14 @@ function editArticle(original, { conflict, selectedDraft, onBack, retryOperation
     id = 'new:' + uuid();
     restored = null;
   }
+  // A draft can outlive a restore, even when updatedAt did not change.
+  // Keep its old generation through subsequent autosaves and offer a copy.
+  const generation = state.syncGeneration ?? 'initial';
+  const draftGeneration = restored?.base ? restored.generation ?? 'initial' : generation;
+  if (restored?.base && (draftGeneration !== generation || restored.base.needsRefresh || original?.needsRefresh)) {
+    original = conflict = retryOperation = null;
+  }
+  if (original?.needsRefresh) return showFeedback('文章尚未刷新，请先完成同步再编辑。');
   const baseArticle = original ? restored?.base ?? original : null;
   const fields = restored?.fields ?? (conflict
     ? mergeEditorFields('articles', conflict.remote, conflict.op) : editableFields('articles', original));
@@ -478,7 +486,7 @@ function editArticle(original, { conflict, selectedDraft, onBack, retryOperation
     });
 
     session = autosaveArticleDraft(() => ({
-      id, base: baseArticle ?? restored?.base ?? null, savedAt: Date.now(), folder: folder?.value,
+      id, generation: draftGeneration, base: baseArticle ?? restored?.base ?? null, savedAt: Date.now(), folder: folder?.value,
       fields: { title: title.value, ...rich.body(), isPrivate: privacy.checked }, files: picker.files(),
     }), async snapshot => {
       await saveArticleDraft(key, snapshot);
@@ -500,6 +508,9 @@ function editArticle(original, { conflict, selectedDraft, onBack, retryOperation
       const title = values.get('title').trim();
       const body = rich.body();
       if (!title || !rich.hasContent()) throw new Error('请填写标题，并在正文输入文字或插图。');
+      if (baseArticle && generation !== (state.syncGeneration ?? 'initial')) {
+        throw new Error('Mac 资料库已恢复，请重新打开本地草稿并另存为新文章。');
+      }
       const base = conflict ? resolveEdit(state, conflict.op, baseArticle) : state;
       const next = saveEditor(base, 'articles', baseArticle, { title, ...body, isPrivate: privacy.checked }, picker.files(), {
         retryOperation,
@@ -852,6 +863,7 @@ function readArticle(item, op, readOnly) {
       date || badge ? el('p', { class: 'reader-meta' }, [date, badge].filter(Boolean).join(' · ')) : '',
       el('h1', {}, title));
     content.append(heading);
+    if (item.needsRefresh) content.append(el('p', { class: 'muted' }, '当前显示缓存内容，请完成同步后再编辑。'));
     const titleObserver = new IntersectionObserver(([entry]) => {
       toolbar.classList.toggle('reader-heading-scrolled', !entry.isIntersecting);
     }, { root: dialog });
@@ -909,7 +921,7 @@ function readArticle(item, op, readOnly) {
       content.append(attachments);
     }
     position = rememberReadingPosition(dialog, body, pairing?.workspaceID, item);
-    addReaderTools(dialog, toolbar, body, position, !readOnly && !op?.attempted ? () => {
+    addReaderTools(dialog, toolbar, body, position, !readOnly && !item.needsRefresh && !op?.attempted ? () => {
       position.save();
       edit('articles', item, { onBack: () => detail('articles', item) });
     } : null);
@@ -1029,13 +1041,13 @@ async function sync({ onlyOperationID, statusDialog } = {}) {
   busy = true;
   notice = '';
   updateSyncView();
-  const persist = async next => {
+  const persist = async (next, options) => {
     const becamePrivate = !privacyModeEnabled && ['articles', 'moments'].some(kind => {
       if (next[kind] === state[kind]) return false;
       const previouslyVisible = new Set(visibleRecords(kind).map(item => keyOf(kind, item)));
       return next[kind].some(item => isPrivateRecord(item) && previouslyVisible.has(keyOf(kind, item)));
     });
-    await commit(next);
+    await commit(next, options);
     if (becamePrivate) {
       gallery?.close();
       if (modal !== statusDialog) modal?.close();

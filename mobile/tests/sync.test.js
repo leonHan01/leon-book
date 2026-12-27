@@ -392,3 +392,33 @@ test('a Mac privacy change also hides a conflicting mobile preview', async () =>
   assert.equal(synced.moments[0].text, 'Offline edit');
   assert.equal(synced.moments[0].remoteIsPrivate, true);
 });
+
+test('restore invalidates same-version bodies even if the first pull fails and the phone restarts', async () => {
+  const summary = { slug: 'a', title: 'Restored', updatedAt: 'same' };
+  const state = { ...emptyState(), pairing, syncGeneration: 'initial', articles: [{ ...summary, body: 'stale' }] };
+  let saved, cleared = false, attempts = 0;
+  const persist = async (next, options) => {
+    saved = structuredClone(next);
+    if (options?.clearAttachments) cleared = true;
+  };
+  const rpc = async (action, args) => {
+    if (action === 'hello') return { workspaceID: pairing.workspaceID, generation: 'restored' };
+    if (args.method === 'articles.get') {
+      if (++attempts === 1) throw new Error('disconnected');
+      return { result: { ...summary, body: 'restored' } };
+    }
+    const items = args.method === 'articles.list' ? [summary] : [];
+    return { result: { items, total: items.length, hasMore: false, snapshot: 'ok' } };
+  };
+  await assert.rejects(new SyncEngine(state, persist, rpc).run(), /disconnected/);
+  assert.equal(cleared, true);
+  assert.equal(saved.articles[0].needsRefresh, true);
+  for (const stale of [saved.articles[0], state.articles[0]]) {
+    assert.throws(() => saveEditor(saved, 'articles', stale, { title: 'edit', body: 'stale + edit' }), /尚未刷新/);
+  }
+  assert.equal(saved.outbox.length, 0);
+  const recovered = await new SyncEngine(saved, persist, rpc).run();
+  assert.deepEqual(recovered.articles, [{ ...summary, body: 'restored' }]);
+  await new SyncEngine(recovered, persist, rpc).run();
+  assert.equal(attempts, 2);
+});

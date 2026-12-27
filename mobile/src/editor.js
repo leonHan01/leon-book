@@ -54,6 +54,10 @@ export function saveEditor(state, kind, original, fields, files, { articleDestin
     state = retry.state;
     original = retry.record;
   }
+  if (kind === 'articles' && original && (original.needsRefresh ||
+      state.articles.some(article => article.slug === original.slug && article.needsRefresh))) {
+    throw new Error('文章尚未刷新，请先完成同步再编辑。');
+  }
   const creating = !original;
   const operationID = uuid();
   const key = creating ? (kind === 'articles' ? `mobile-${operationID}` : `local-${operationID}`) : keyOf(kind, original);

@@ -1128,6 +1128,9 @@ public actor LocalBlogStore {
                 if article.isPrivate != nil {
                     try db().execute("UPDATE articles SET privacy_override = NULL WHERE slug = ?", values: [.text(slug)])
                 }
+                for move in relocated.moves {
+                    try clearPendingUpload("/media/inbox/\(move.source.lastPathComponent)")
+                }
                 try insertArticle(sourcedSaved, into: db())
                 if let activityType {
                     try recordActivityEvent(type: activityType, at: activityDate(from: updatedAt) ?? Date())
@@ -1322,26 +1325,6 @@ public actor LocalBlogStore {
         try? fileManager.removeItem(at: draftsURL.appendingPathComponent("\(safeSlug).json"))
     }
 
-    func writeArticleSidecars(_ article: NativeArticle) throws {
-        try requireWritableArticleSource()
-        let record = try MarkdownArticleSource.write(
-            article,
-            relativePath: article.sourceRelativePath,
-            in: articlesURL
-        )
-        let sourced = applyingSourceRecord(record, to: article)
-        try db().execute(
-            "UPDATE articles SET source_relative_path = ?, source_content_hash = ?, source_imported_at = ? WHERE slug = ?",
-            values: [
-                .text(sourced.sourceRelativePath),
-                sourced.sourceContentHash.map(SQLiteValue.text) ?? .null,
-                sourced.sourceImportedAt.map(SQLiteValue.text) ?? .null,
-                .text(sourced.slug),
-            ]
-        )
-        try writeArticleJSONSidecars(sourced)
-    }
-
     func writeArticleJSONSidecars(_ article: NativeArticle, updatingStamp: Bool = true) throws {
         let safeSlug = try requireSafeSegment(article.slug, label: "文章 slug")
         let fileName = "\(safeSlug).json"
@@ -1358,12 +1341,10 @@ public actor LocalBlogStore {
         }
     }
 
-    func removeArticleFiles(for slug: String, sourceRelativePath: String? = nil) {
+    // Soft deletion already removed the source. Any new file at its path belongs to someone else.
+    func removeArticleFiles(for slug: String) {
         guard let safeSlug = try? requireSafeSegment(slug, label: "文章 slug") else { return }
         removeArticleJSONSidecars(for: safeSlug)
-        if let sourceRelativePath, !markdownWorkspaceSource.mode.isReadOnly {
-            try? MarkdownArticleSource.remove(relativePath: sourceRelativePath, in: articlesURL)
-        }
         guard !Self.reservedMediaDirectories.contains(safeSlug) else { return }
         let articleMediaURL = mediaURL.appendingPathComponent(safeSlug, isDirectory: true)
         guard let files = try? FileManager.default.contentsOfDirectory(
@@ -1399,6 +1380,9 @@ public actor LocalBlogStore {
         func relocate(_ storedPath: String) throws -> String {
             let normalized = normalizeMediaURL(storedPath)
             guard let range = normalized.range(of: "/media/inbox/") else { return normalized }
+            // A previous autosave must still resolve its original attachment.
+            if try db().integer("SELECT 1 FROM media_references WHERE normalized_url = ? AND owner_type != 'upload' LIMIT 1",
+                                values: [.text(normalized)]) == 1 { return normalized }
             // Media explicitly kept in a library has a stable public URL.
             if try db().integer("SELECT COUNT(*) FROM photo_library_items WHERE url = ?", values: [.text(normalized)]) == 1 {
                 return normalized
