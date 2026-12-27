@@ -5760,6 +5760,11 @@ private extension LocalBlogStore {
         try migrateSearchAccelerationIndexesIfNeeded()
     }
 
+    func simulatePreRevisionMediaIndex() throws {
+        try db().execute("DELETE FROM media_references WHERE owner_type IN ('revision', 'privateRevision', 'upload')")
+        try db().execute("UPDATE metadata SET value = 'done' WHERE key = 'media_references_v1'")
+    }
+
     func expireReviewTrash() throws {
         try db().execute("UPDATE articles SET delete_expires_at = '2000-01-01' WHERE deleted_at IS NOT NULL")
         try purgeExpiredTrash()
@@ -5833,6 +5838,8 @@ final class ReviewRegressionTests {
         let snapshot = NativeArticleRevisionSnapshot(banner: nil, body: "draft", category: "", excerpt: "",
             media: [media], status: .draft, tags: [], title: "Private", articleUpdatedAt: nil, isPrivate: true)
         _ = try await store.saveArticleAutosave(draftKey: "draft1", articleSlug: nil, snapshot: snapshot)
+        // Simulate an upgrade with a private autosave but no historic media rows.
+        try await store.simulatePreRevisionMediaIndex()
         await store.closeForRestore()
         let reopened = LocalBlogStore(rootURL: url, contentPrivacy: privacy)
         XCTAssertTrue(try await reopened.photoLibrarySnapshot().photos.isEmpty)

@@ -422,3 +422,18 @@ test('restore invalidates same-version bodies even if the first pull fails and t
   await new SyncEngine(recovered, persist, rpc).run();
   assert.equal(attempts, 2);
 });
+
+test('a stale edit queued by an older client requires reconciliation before any push', async () => {
+  const article = { slug: 'a', body: 'old', updatedAt: 'T', title: 'Title' };
+  const state = saveEditor({ ...emptyState(), pairing, syncGeneration: 'restored', articles: [article] },
+    'articles', article, { body: 'old plus offline changes', format: 'text' });
+  state.articles[0].needsRefresh = true;
+  const synced = await new SyncEngine(state, async () => {}, async (action, args) => {
+    if (action === 'hello') return { workspaceID: pairing.workspaceID, generation: 'restored' };
+    assert.notEqual(action, 'push');
+    const items = args.method === 'articles.list' ? [article] : [];
+    return { result: { items, total: items.length, hasMore: false, snapshot: 'ok' } };
+  }).run();
+  assert.equal(synced.outbox[0].error.code, 'workspace_restored');
+  assert.equal(synced.articles[0].body, 'old plus offline changes');
+});

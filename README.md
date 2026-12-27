@@ -106,6 +106,8 @@ Sending uses your configured SMTP service directly and requires a network connec
 
 Articles, local posts, and Q&A items can be marked as private. Use the lock button at the bottom of the main navigation rail to toggle privacy mode across open windows, hiding or revealing private content without restarting.
 
+When you switch users, the window keeps hidden post and answer drafts in memory separately for each workspace. Save important changes before closing the window. Canvas exports replace private or unavailable article and post references with placeholders. Text you type directly on the canvas remains in the export.
+
 The app supports light and dark themes, customizable reading typography, and switching between English and Simplified Chinese in **Settings**.
 
 ## Mobile sync
@@ -156,7 +158,7 @@ Older Markdown content retains a compatibility read and one-way conversion path.
 
 ### Backups
 
-Choose a separate destination in **Settings → Backups**. After data changes, the default policy creates at most one automatic snapshot per hour, retains snapshots for 90 days, caps the set at 60, and keeps at least 10 GB free. These limits are configurable, and you can also back up manually. Automatic cleanup only removes verified snapshots bearing the LeonBook identifier and keeps at least one verified recovery point. Older unmarked backups and damaged snapshots require manual management and may use extra space.
+Choose a separate destination in **Settings → Backups**. After data changes, the default policy creates at most one automatic snapshot per hour, retains snapshots for 90 days, caps the set at 60, and keeps at least 10 GB free. These limits are configurable, and you can also back up manually. Each library has its own retention limits. Automatic cleanup only removes verified snapshots belonging to the current library and keeps at least one verified recovery point. After moving or copying a library, snapshots from the old path remain available for manual restore. Manage these, older snapshots without a library identifier, and damaged snapshots manually.
 
 Snapshots include the data root and its user workspaces. Unchanged files use APFS clones when available, or reuse/copy from earlier snapshots. The app offers snapshot verification and whole-library restore, with a safety snapshot before restoration. The destination must be outside the live data directory; any legacy externally mounted article folders need separate backups. Backups are local, unencrypted files and are not uploaded automatically.
 

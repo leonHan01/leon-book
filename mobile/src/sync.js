@@ -267,6 +267,15 @@ export class SyncEngine {
       let next = structuredClone(this.state);
       let upgrade;
       const local = this.state[original.kind].find(item => keyOf(original.kind, item) === original.key);
+      // Earlier clients could queue an edit from an invalidated cache.
+      // Keep the local preview for manual reconciliation, never push it blindly.
+      if (original.method === 'articles.update' && local?.needsRefresh) {
+        const stale = next.outbox.find(op => op.id === original.id);
+        stale.error = restored;
+        delete stale.transferError;
+        await this.commit(next);
+        continue;
+      }
       if (original.kind === 'articles' && identity.supportsInlineArticleImages !== true && inlineArticleIDs(original.params.body).size) {
         upgrade = '请升级 Mac 版 LeonBook，再同步含正文插图的文章。';
       } else if (original.method === 'articles.create' && original.params.destinationFolder && identity.supportsArticleDestination !== true) {
