@@ -240,7 +240,7 @@ public final class NativeAppModel: ObservableObject {
     private var momentTimelineReferenceDay = Calendar.current.startOfDay(for: Date())
     var nextMomentCursor: NativeMomentCursor?
     var momentFeedGeneration = 0
-    private var momentSearchTask: Task<Void, Never>?
+    var momentSearchTask: Task<Void, Never>?
     var questionSearchTask: Task<Void, Never>?
     var globalSearchTask: Task<Void, Never>?
     var globalSearchGeneration = 0
@@ -254,6 +254,7 @@ public final class NativeAppModel: ObservableObject {
     var articleListSearchGeneration = 0
     var articleNavigationGeneration = 0
     private var automationObserver: NSObjectProtocol?
+    private var markdownConfigurationObserver: NSObjectProtocol?
     private var calendarObservers: [NSObjectProtocol] = []
     var automationRetryTask: Task<Void, Never>?
     private let momentPageSize = 40
@@ -272,6 +273,16 @@ public final class NativeAppModel: ObservableObject {
         let store = injectedStore ?? LocalBlogStore()
         self.store = store
         userWorkspaces = injectedUserWorkspaces ?? UserWorkspaceStore(rootURL: store.rootURL)
+        NativeWorkspaceWindows.register(self)
+        markdownConfigurationObserver = NotificationCenter.default.addObserver(
+            forName: .leonBookMarkdownConfigurationChanged, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let root = notification.object as? URL else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.store.rootURL == root else { return }
+                await self.refreshMarkdownWorkspaceConfiguration()
+            }
+        }
         automationObserver = NotificationCenter.default.addObserver(
             forName: NativeAutomationInbox.didEnqueueNotification,
             object: nil,
@@ -320,6 +331,7 @@ public final class NativeAppModel: ObservableObject {
         if let automationObserver {
             NotificationCenter.default.removeObserver(automationObserver)
         }
+        if let markdownConfigurationObserver { NotificationCenter.default.removeObserver(markdownConfigurationObserver) }
         for observer in calendarObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -688,11 +700,19 @@ public final class NativeAppModel: ObservableObject {
         }
     }
 
-    func connect(to rootURL: URL) async throws {
+    func connect(to rootURL: URL, preferredUserID: String? = nil) async throws {
+        try WorkspaceStorageLifecycle.requireAvailable(rootURL)
         userWorkspaces = UserWorkspaceStore(rootURL: rootURL)
         store = LocalBlogStore(rootURL: rootURL)
         dataRootDirectoryPath = rootURL.standardizedFileURL.path
-        let workspace = try await userWorkspaces.prepare()
+        var workspace = try await userWorkspaces.prepare()
+        if let preferredUserID, let user = workspace.users.first(where: { $0.id == preferredUserID }) {
+            workspace = NativeWorkspaceState(
+                activeUser: user,
+                users: workspace.users,
+                workspaceURL: workspace.workspaceURL.deletingLastPathComponent().appendingPathComponent(user.id)
+            )
+        }
         try await loadWorkspace(workspace)
         needsWorkDirectorySelection = false
         storageReady = true

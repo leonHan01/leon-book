@@ -4817,6 +4817,198 @@ final class LocalBackupManagerTests {
     }
 }
 
+final class DataIntegrityTests {
+    func testRestoreClosesAllStoresAndBlocksNewConnections() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let live = root.appendingPathComponent("live")
+        let users = UserWorkspaceStore(rootURL: live)
+        let workspace = try await users.prepare().workspaceURL
+        let first = LocalBlogStore(rootURL: workspace)
+        let original = try await first.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        let second = LocalBlogStore(rootURL: workspace)
+        _ = try await second.listArticles()
+        try await first.prepareForBackup()
+        try await users.prepareForBackup()
+        let snapshot = try LocalBackupManager.createManagedSnapshot(source: live, destination: root.appendingPathComponent("backups"), policy: NativeBackupPolicy(minimumFreeSpaceBytes: 0)).snapshot
+        _ = try await second.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: original.updatedAt, body: "Changed"))
+        let suspension = try WorkspaceStorageLifecycle.suspend(in: live)
+        defer { suspension.finish() }
+        try await suspension.prepareAndClose()
+        let duringRestore = LocalBlogStore(rootURL: workspace)
+        for store in [first, second, duringRestore] {
+            do { _ = try await store.listArticles(); XCTFail("storage must remain closed until restore finishes") }
+            catch { }
+        }
+        do { _ = try await users.prepare(); XCTFail("user registry must also stay closed") }
+        catch { }
+        try LocalBackupManager.restoreSnapshot(at: snapshot.url, to: live, minimumFreeSpaceBytes: 0)
+        suspension.finish()
+        for store in [first, second, duringRestore] {
+            XCTAssertEqual(try await store.getArticle(slug: "note").body, "Original")
+            await store.closeForRestore()
+        }
+        XCTAssertEqual(try await users.prepare().workspaceURL, workspace)
+        await users.closeForRestore()
+    }
+
+    func testRestoreWaitsForAsyncMediaWrites() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lease = try WorkspaceStorageLifecycle.beginAsyncWrite(in: root.appendingPathComponent("workspaces/user"))
+        do { _ = try WorkspaceStorageLifecycle.suspend(in: root); XCTFail("restore must reject an active media copy") }
+        catch { }
+        withExtendedLifetime(lease) { }
+    }
+
+    @MainActor
+    func testRestoreReconnectsEveryWindowAndPreservesDraftOnFailure() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let live = root.appendingPathComponent("live")
+        let backups = root.appendingPathComponent("backups")
+        let first = NativeAppModel(navigationScopeID: nil, startsAutomatically: false, store: LocalBlogStore(rootURL: live))
+        let second = NativeAppModel(navigationScopeID: nil, startsAutomatically: false, store: LocalBlogStore(rootURL: live))
+        for model in [first, second] {
+            try await model.connect(to: live)
+            model.isLoading = false
+            model.backupDirectoryPath = backups.path
+            model.backupPolicy = NativeBackupPolicy(minimumFreeSpaceBytes: 0)
+            model.stopMarkdownSourceMonitor()
+        }
+        let original = try await first.store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        try await first.store.prepareForBackup()
+        try await first.userWorkspaces.prepareForBackup()
+        let snapshot = try LocalBackupManager.createManagedSnapshot(source: live, destination: backups, policy: NativeBackupPolicy(minimumFreeSpaceBytes: 0)).snapshot
+        _ = try await second.store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: original.updatedAt, body: "Changed"))
+        await first.performBackupRestore(snapshot)
+        for model in [first, second] {
+            XCTAssertTrue(model.storageReady)
+            XCTAssertFalse(model.isRestoringBackup)
+            XCTAssertEqual(try await model.store.getArticle(slug: "note").body, "Original")
+            model.stopMarkdownSourceMonitor()
+        }
+        second.editor.title = "Unsaved draft"
+        second.editor.body = "Keep this draft if validation fails"
+        let snapshotArticle = snapshot.url.appendingPathComponent("workspaces/leon/articles/note.md")
+        try Data("corrupt".utf8).write(to: snapshotArticle, options: .atomic)
+        await first.performBackupRestore(snapshot)
+        XCTAssertTrue(first.storageReady)
+        XCTAssertTrue(second.storageReady)
+        XCTAssertEqual(second.editor.body, "Keep this draft if validation fails")
+        XCTAssertNotNil(first.errorMessage)
+        for model in [first, second] {
+            model.pauseForWorkspaceRestore()
+            await model.store.closeForRestore()
+            await model.userWorkspaces.closeForRestore()
+        }
+    }
+
+    func testExternalEditBeforeWatcherIsNotOverwritten() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        let original = try await store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        let file = root.appendingPathComponent("articles/note.md")
+        let external = try String(contentsOf: file, encoding: .utf8).replacingOccurrences(of: "Original", with: "External")
+        try Data(external.utf8).write(to: file, options: .atomic)
+        do {
+            _ = try await store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: original.updatedAt, body: "Local"))
+            XCTFail("saving before the watcher runs must reject external changes")
+        } catch NativeStoreError.conflict { }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), external)
+        XCTAssertEqual(try await store.getArticle(slug: "note").body, "External")
+        await store.closeForRestore()
+    }
+
+    func testFailedSaveRestoresExactMarkdownAndDoesNotCreateNewFile() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        let original = try await store.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        let file = root.appendingPathComponent("articles/note.md")
+        let before = try Data(contentsOf: file)
+        let fault = try SQLiteDatabase(url: root.appendingPathComponent("leon-book.sqlite"))
+        try fault.execute("CREATE TRIGGER reject_article BEFORE INSERT ON articles BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+        for (slug, version) in [("note", Optional(original.updatedAt)), ("new-note", nil)] {
+            do {
+                _ = try await store.saveArticle(article(slug: slug, status: .draft, expectedUpdatedAt: version, body: "Rejected"))
+                XCTFail("injected database failure must fail the save")
+            } catch { }
+        }
+        XCTAssertEqual(try Data(contentsOf: file), before, "failed save must restore the original bytes")
+        XCTAssertEqual(try await store.getArticle(slug: "note").body, "Original")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("articles/new-note.md").path))
+        fault.close()
+        await store.closeForRestore()
+    }
+
+    func testFailedSaveReturnsAttachmentsToInbox() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        _ = try await store.listArticles()
+        let inbox = root.appendingPathComponent("media/inbox")
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let file = inbox.appendingPathComponent("attachment.png")
+        try Data("image".utf8).write(to: file)
+        let fault = try SQLiteDatabase(url: root.appendingPathComponent("leon-book.sqlite"))
+        try fault.execute("CREATE TRIGGER reject_article BEFORE INSERT ON articles BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+        do {
+            _ = try await store.saveArticle(NativeSaveArticle(
+                banner: nil, body: "![image](/media/inbox/attachment.png)", category: "", excerpt: "",
+                media: [NativeMedia(kind: "image", name: "attachment.png", size: 5, url: "/media/inbox/attachment.png")],
+                slug: "note", status: .draft, tags: [], title: "Note", expectedUpdatedAt: nil
+            ))
+            XCTFail("injected database failure must fail the save")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: file), Data("image".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("media/note/attachment.png").path))
+        fault.close()
+        await store.closeForRestore()
+    }
+
+    func testReadOnlySwitchAppliesToAlreadyOpenStores() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = root.appendingPathComponent("workspace")
+        let vault = root.appendingPathComponent("vault")
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+        let first = LocalBlogStore(rootURL: workspace)
+        _ = try await first.configureMarkdownWorkspaceSource(mode: .directEdit, directoryURL: vault)
+        let original = try await first.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: nil, body: "Original"))
+        let second = LocalBlogStore(rootURL: workspace)
+        _ = try await second.listArticles()
+        _ = try await first.configureMarkdownWorkspaceSource(mode: .readOnlyMount, directoryURL: vault)
+        do {
+            _ = try await second.saveArticle(article(slug: "note", status: .draft, expectedUpdatedAt: original.updatedAt, body: "Forbidden"))
+            XCTFail("a previously opened store must honor the current read-only setting")
+        } catch NativeStoreError.readOnlyArticleSource { }
+        XCTAssertEqual(try await second.markdownWorkspaceSourceState().mode, .readOnlyMount)
+        XCTAssertEqual(try await first.getArticle(slug: "note").body, "Original")
+        await first.closeForRestore()
+        await second.closeForRestore()
+    }
+
+    func testBackupDetectsSameSizeContentWithPreservedTimestamp() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let destination = root.appendingPathComponent("backups")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let file = source.appendingPathComponent("note.md")
+        try Data("BEFORE".utf8).write(to: file)
+        let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        let policy = NativeBackupPolicy(minimumFreeSpaceBytes: 0)
+        _ = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: policy)
+        try Data("AFTER!".utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        let snapshot = try LocalBackupManager.createManagedSnapshot(source: source, destination: destination, policy: policy).snapshot
+        XCTAssertEqual(try String(contentsOf: snapshot.url.appendingPathComponent("note.md"), encoding: .utf8), "AFTER!")
+        XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: snapshot.url).verifiedChecksums)
+    }
+}
+
 private func makeTemporaryDirectory() throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("leon-book-tests-\(UUID().uuidString)", isDirectory: true)
@@ -4828,6 +5020,14 @@ private func makeTemporaryDirectory() throws -> URL {
 struct LeonBookUnitTests {
     static func main() async {
         var tests: [(String, () async throws -> Void)] = [
+            ("DataIntegrityTests.testFailedSaveReturnsAttachmentsToInbox", { try await DataIntegrityTests().testFailedSaveReturnsAttachmentsToInbox() }),
+            ("DataIntegrityTests.testRestoreClosesAllStoresAndBlocksNewConnections", { try await DataIntegrityTests().testRestoreClosesAllStoresAndBlocksNewConnections() }),
+            ("DataIntegrityTests.testRestoreWaitsForAsyncMediaWrites", { try await DataIntegrityTests().testRestoreWaitsForAsyncMediaWrites() }),
+            ("DataIntegrityTests.testRestoreReconnectsEveryWindowAndPreservesDraftOnFailure", { try await DataIntegrityTests().testRestoreReconnectsEveryWindowAndPreservesDraftOnFailure() }),
+            ("DataIntegrityTests.testExternalEditBeforeWatcherIsNotOverwritten", { try await DataIntegrityTests().testExternalEditBeforeWatcherIsNotOverwritten() }),
+            ("DataIntegrityTests.testFailedSaveRestoresExactMarkdownAndDoesNotCreateNewFile", { try await DataIntegrityTests().testFailedSaveRestoresExactMarkdownAndDoesNotCreateNewFile() }),
+            ("DataIntegrityTests.testReadOnlySwitchAppliesToAlreadyOpenStores", { try await DataIntegrityTests().testReadOnlySwitchAppliesToAlreadyOpenStores() }),
+            ("DataIntegrityTests.testBackupDetectsSameSizeContentWithPreservedTimestamp", { try await DataIntegrityTests().testBackupDetectsSameSizeContentWithPreservedTimestamp() }),
             ("NativeModelsTests.testLanguagePreferencesPersistAndLocalizationsResolve", { await MainActor.run { NativeModelsTests().testLanguagePreferencesPersistAndLocalizationsResolve() } }),
             ("NativeModelsTests.testEnglishCatalogCoversEditorSurface", { NativeModelsTests().testEnglishCatalogCoversEditorSurface() }),
             ("NativeModelsTests.testVideoPlaybackFormatsAndPersistsResumePositions", { NativeModelsTests().testVideoPlaybackFormatsAndPersistsResumePositions() }),

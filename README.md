@@ -6,6 +6,10 @@
 
 The app is built with SwiftUI and stores data directly on the local filesystem. It does not depend on an external browser, Node.js service, or HTTP API.
 
+[Requirements](#requirements) · [Commands](#commands) · [Local data](#local-data) · [Development](#development)
+
+**Moving to another Mac?** Back up the workspace before switching folders. Transfer the database and media together, then open an article with an attachment to verify the copy.
+
 ## Screenshots
 
 The screenshots below use an isolated `Product Demo` workspace populated with English mock articles, backlinks, posts, and a Q&A thread.
