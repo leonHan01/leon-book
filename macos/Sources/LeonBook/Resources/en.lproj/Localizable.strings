@@ -947,6 +947,11 @@
 "确认复制 %lld 篇" = "Confirm Copying %lld Articles";
 "扫描提示（%lld）" = "Scan Warnings (%lld)";
 "快照浏览（%lld）" = "Browse Snapshots (%lld)";
+"其他资料库或旧版快照（%lld）" = "Other Libraries and Legacy Snapshots (%lld)";
+"这些快照仅供手动恢复，不会自动清理。恢复会替换当前资料库。" = "These snapshots are available for manual restore and excluded from automatic cleanup. Restoring one replaces the current library.";
+"所选项目包含隐藏的文章，请先显示私密内容并核对后再删除。" = "This selection includes hidden articles. Show private content and review the selection before deleting.";
+"备份资料库标识损坏" = "The backup library identifier is damaged.";
+"无法识别备份资料库" = "The backup library could not be identified.";
 "回答 %lld" = "Answer %lld";
 "未加载的扩展包（%lld）" = "Unloaded Extension Packages (%lld)";
 "编辑“%@”…" = "Edit “%@”…";
@@ -1982,6 +1987,7 @@
 "未命名分组" = "Untitled Group";
 "本地工作区" = "Local Workspace";
 "本地画板 · 保存后更新文章" = "Local whiteboard · Save to update the article";
+"复制后画布连线将超过 5000 条。" = "Duplicating this selection would exceed the limit of 5,000 connections.";
 "检测到其他窗口的修改，已将本次内容另存为冲突副本。" = "Changes from another window were detected. Your edits were saved as a conflict copy.";
 "正在保存画板…" = "Saving whiteboard…";
 "正在加载 Excalidraw…" = "Loading Excalidraw…";
@@ -2572,3 +2578,37 @@
 "连接聊天服务…" = "Connect to Chat…";
 "连接后即可开始聊天" = "Connect to start chatting";
 "还没有会话" = "No conversations yet";
+
+/* Dashboard usage statistics */
+"使用统计" = "Usage Statistics";
+"记录文章和微博的发布、编辑及图片上传" = "Publishing and editing articles and posts, and uploading images";
+"文章发布" = "Articles Published";
+"文章编辑" = "Article Edits";
+"微博发布" = "Posts Published";
+"微博编辑" = "Post Edits";
+"图片上传" = "Image Uploads";
+"其他活动" = "Other Activity";
+"时间范围" = "Time Range";
+"近 %@ 天" = "Last %@ Days";
+"活动类型" = "Activity Type";
+"活动次数" = "Activities";
+"活跃天数" = "Active Days";
+"最长连续天数" = "Longest Streak (Days)";
+"单日最高次数" = "Daily Peak";
+"所选范围内暂无创作活动" = "No writing activity matches your selection";
+"按本地时间汇总工作区保留的最近 10,000 条创作记录，包含私密内容的活动次数。" = "Based on up to 10,000 recent workspace activities in local time. Counts include activity on private content.";
+"按当前可见文章汇总，阅读次数为历史累计值。" = "Includes currently visible articles and their lifetime views.";
+"总字数" = "Total Words";
+"累计阅读次数" = "Lifetime Views";
+"读过的文章" = "Articles Read";
+"阅读排行 · 前五篇" = "Top 5 Articles by Views";
+"暂无阅读记录" = "No views yet";
+"分类篇数 · 前五名" = "Top 5 Categories by Article Count";
+"文章篇幅分布" = "Articles by Word Count";
+"每日活动次数" = "Daily Activity";
+"每月活动次数" = "Monthly Activity";
+"星期分布" = "By Weekday";
+"活跃时段" = "By Hour";
+"活动构成" = "Activity Breakdown";
+"峰值" = "Peak";
+"日期或时段" = "Date or Time";

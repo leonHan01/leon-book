@@ -220,9 +220,9 @@ extension LocalBlogStore {
     public func deleteMoment(id: String, expectedUpdatedAt: String? = nil) throws {
         try prepare()
         let safeID = try requireSafeSegment(id, label: "微博 ID")
-        _ = try getMoment(id: safeID)
+        let current = try getMoment(id: safeID)
 
-        let deletedAt = timestamp(from: Date())
+        let deletedAt = nextTimestamp(after: current.updatedAt)
         let expiresAt = timestamp(afterDays: Self.trashRetentionDays)
         try db().transaction {
             if let expectedUpdatedAt, try moment(withID: safeID)?.updatedAt != expectedUpdatedAt { throw NativeStoreError.conflict }

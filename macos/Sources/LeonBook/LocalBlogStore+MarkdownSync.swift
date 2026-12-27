@@ -169,24 +169,83 @@ extension LocalBlogStore {
         try refreshMarkdownSources(restoringDeletedSources: markdownWorkspaceSource.mode.isMounted)
     }
 
+    // Background checks can reuse a verified hash for at most six hours.
+    // Explicit refresh, configuration changes and file events always read the source.
+    func verifyMarkdownSources() throws -> NativeMarkdownSyncResult {
+        try prepare()
+        return try refreshMarkdownSources(restoringDeletedSources: markdownWorkspaceSource.mode.isMounted,
+                                          reuseVerifiedFiles: true)
+    }
+
     private func refreshMarkdownSources(
-        restoringDeletedSources: Bool
+        restoringDeletedSources: Bool, reuseVerifiedFiles: Bool = false
     ) throws -> NativeMarkdownSyncResult {
         try prepare()
-        let records = try MarkdownArticleSource.scan(in: articlesURL)
-        if restoringDeletedSources {
-            try restoreDeletedArticlesPresentInSelectedSource(records)
+        let database = try db()
+        let root = articlesURL
+        let now = Int(Date().timeIntervalSince1970)
+        var existing = Set<String>()
+        var hashes: [String: String] = [:]
+        var hasLegacyPaths = false
+        var verified: [String: String] = [:]
+        try database.query("""
+            SELECT coalesce(a.source_relative_path, a.slug || '.md'), v.stamp, a.source_content_hash, a.source_relative_path
+            FROM articles a LEFT JOIN source_verifications v
+              ON v.path = a.source_relative_path AND v.hash = a.source_content_hash
+             AND v.verified_at BETWEEN ? AND ?
+            WHERE a.deleted_at IS NULL
+            """, values: [.integer(now - 6 * 3600), .integer(now)]) { row in
+            guard let path = row.text(at: 0) else { return }
+            existing.insert(path)
+            hashes[path] = row.text(at: 2)
+            if row.text(at: 3) == nil { hasLegacyPaths = true }
+            if reuseVerifiedFiles { verified[path] = row.text(at: 1) }
         }
-        let activeArticles = try allArticles()
-        let deletedIdentities = try deletedArticleSourceIdentities()
-        return try reconcileMarkdownSources(
-            records: records,
-            activeArticles: activeArticles,
-            knownSlugs: try storedArticleSlugs(),
-            deletedSlugs: deletedIdentities.slugs,
-            deletedPaths: deletedIdentities.paths,
-            affectedPaths: nil
-        )
+
+        var stamps: [String: String] = [:]
+        var skipped = 0
+        let records = try MarkdownArticleSource.scan(in: root) { path, values in
+            existing.remove(path)
+            guard let size = values.fileSize, let modified = values.contentModificationDate,
+                  let changed = values.attributeModificationDate else { return false }
+            let stamp = "\(root.path)|\(size)|\(modified.timeIntervalSince1970.bitPattern)|\(changed.timeIntervalSince1970.bitPattern)"
+            if verified[path] == stamp {
+                skipped += 1
+                return true
+            }
+            stamps[path] = stamp
+            return false
+        }
+        // Remaining paths disappeared. Match them with new records before deciding
+        // which ones are moves. Unchanged files never need their SQLite bodies.
+        guard !records.isEmpty || !existing.isEmpty else { return NativeMarkdownSyncResult(unchangedCount: skipped) }
+        let changed = records.filter { hashes[$0.relativePath] != $0.contentHash }
+        skipped += records.count - changed.count
+        let result: NativeMarkdownSyncResult
+        if changed.isEmpty && existing.isEmpty {
+            result = NativeMarkdownSyncResult(unchangedCount: skipped)
+        } else {
+            if restoringDeletedSources { try restoreDeletedArticlesPresentInSelectedSource(changed) }
+            let candidates = try hasLegacyPaths ? allArticles()
+                : markdownSyncCandidates(records: changed, changedPaths: existing, changedDirectories: [])
+            let deleted = try deletedArticleSourceIdentities()
+            result = try reconcileMarkdownSources(
+                records: changed, activeArticles: candidates, knownSlugs: try storedArticleSlugs(),
+                deletedSlugs: deleted.slugs, deletedPaths: deleted.paths,
+                affectedPaths: { existing.contains($0) }, alreadyVerified: skipped
+            )
+        }
+        try database.transaction {
+            for path in existing {
+                try database.execute("DELETE FROM source_verifications WHERE path = ?", values: [.text(path)])
+            }
+            for record in records {
+                guard let stamp = stamps[record.relativePath] else { continue }
+                try database.execute("INSERT OR REPLACE INTO source_verifications VALUES (?, ?, ?, ?)",
+                                     values: [.text(record.relativePath), .text(stamp), .text(record.contentHash), .integer(now)])
+            }
+        }
+        return result
     }
 
     /// Reconciles only paths reported by the filesystem event stream. Existing
@@ -250,7 +309,8 @@ extension LocalBlogStore {
         knownSlugs initialKnownSlugs: Set<String>,
         deletedSlugs: Set<String>,
         deletedPaths: Set<String>,
-        affectedPaths: ((String) -> Bool)?
+        affectedPaths: ((String) -> Bool)?,
+        alreadyVerified: Int = 0
     ) throws -> NativeMarkdownSyncResult {
         let scannedPaths = Set(records.map(\.relativePath))
 
@@ -266,7 +326,7 @@ extension LocalBlogStore {
         var insertedCount = 0
         var updatedCount = 0
         var movedCount = 0
-        var unchangedCount = 0
+        var unchangedCount = alreadyVerified
         var warnings: [String] = []
         var changes: [(previous: NativeArticle?, updated: NativeArticle)] = []
         var sourceMoves: [(oldPath: String, newPath: String)] = []
@@ -278,6 +338,11 @@ extension LocalBlogStore {
                 continue
             }
 
+            if let current = byPath[record.relativePath], current.sourceContentHash == record.contentHash,
+               matchedSlugs.insert(current.slug).inserted {
+                unchangedCount += 1
+                continue
+            }
             let hashMatch = byHash[record.contentHash]?.filter { article in
                 !matchedSlugs.contains(article.slug)
                     && !FileManager.default.fileExists(
@@ -296,11 +361,6 @@ extension LocalBlogStore {
 
             if let matched {
                 matchedSlugs.insert(matched.slug)
-                if matched.sourceContentHash == record.contentHash,
-                   matched.sourceRelativePath == record.relativePath {
-                    unchangedCount += 1
-                    continue
-                }
                 let wasMoved = matched.sourceRelativePath != record.relativePath
                 let updated = try article(from: record, preserving: matched)
                 changes.append((matched, updated))

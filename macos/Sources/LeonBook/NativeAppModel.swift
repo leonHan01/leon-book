@@ -334,6 +334,8 @@ public final class NativeAppModel: ObservableObject {
     private var automationObserver: NSObjectProtocol?
     private var markdownConfigurationObserver: NSObjectProtocol?
     private var calendarObservers: [NSObjectProtocol] = []
+    var pendingAutomationChanges = Set<AutomationChange>()
+    var automationRefreshTask: Task<Void, Never>?
     var automationRetryTask: Task<Void, Never>?
     let acceptsAutomationRequests: Bool
     private let momentPageSize = 40
@@ -1170,9 +1172,14 @@ public final class NativeAppModel: ObservableObject {
             errorMessage = NativeLocalization.text("备份进行中，请稍后再保存。")
             return
         }
-        let title = editor.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = editor.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, RichArticleDocument.hasContent(body) || !editor.media.isEmpty else {
+        guard !isSaving else { return }
+        let submitted = editor
+        let activeStore = store
+        let submittedFolder = pendingNewArticleFolderPath
+        let cleanupCandidates = pendingEditorMediaCleanup
+        let title = submitted.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = submitted.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, RichArticleDocument.hasContent(body) || !submitted.media.isEmpty else {
             errorMessage = NativeStoreError.invalidArticle.localizedDescription
             return
         }
@@ -1192,7 +1199,7 @@ public final class NativeAppModel: ObservableObject {
                     kind: .article,
                     title: title,
                     body: body,
-                    attachmentCount: editor.media.count
+                    attachmentCount: submitted.media.count
                 ))
             } catch {
                 errorMessage = error.localizedDescription
@@ -1205,32 +1212,32 @@ public final class NativeAppModel: ObservableObject {
         defer { isSaving = false }
         let slug: String
         do {
-            slug = editor.slug.isEmpty ? try await store.allocateSlug(from: title) : editor.slug
+            slug = submitted.slug.isEmpty ? try await activeStore.allocateSlug(from: title) : submitted.slug
         } catch {
             errorMessage = error.localizedDescription
             return
         }
-        let recoveryID = editor.recoveryID
-        let tags = NativeArticleTag.parse(editor.tags)
+        let recoveryID = submitted.recoveryID
+        let tags = NativeArticleTag.parse(submitted.tags)
         let payload = NativeSaveArticle(
-            banner: editor.banner,
-            body: RichArticleDocument.convertingLegacyBody(editor.body),
-            category: editor.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Notes" : editor.category.trimmingCharacters(in: .whitespacesAndNewlines),
-            excerpt: editor.excerpt,
-            media: editor.media,
+            banner: submitted.banner,
+            body: RichArticleDocument.convertingLegacyBody(submitted.body),
+            category: submitted.category.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Notes" : submitted.category.trimmingCharacters(in: .whitespacesAndNewlines),
+            excerpt: submitted.excerpt,
+            media: submitted.media,
             slug: slug,
             status: status,
             tags: tags,
             title: title,
-            expectedUpdatedAt: editor.updatedAt,
-            properties: editor.properties,
-            sourceRelativePath: editor.isNew
-                ? "\(pendingNewArticleFolderPath ?? NativeArticleDirectoryPolicy.defaultFolderPath)/\(slug).html"
+            expectedUpdatedAt: submitted.updatedAt,
+            properties: submitted.properties,
+            sourceRelativePath: submitted.isNew
+                ? "\(submittedFolder ?? NativeArticleDirectoryPolicy.defaultFolderPath)/\(slug).html"
                 : nil,
-            isPrivate: editor.isPrivate
+            isPrivate: submitted.isPrivate
         )
 
-        let activeStore = store
+        guard store === activeStore, editor.recoveryID == recoveryID else { return }
         do {
             let saved = try await activeStore.saveArticle(payload)
             try await activeStore.attachArticleRevisions(draftKey: recoveryID, toArticleSlug: saved.slug)
@@ -1239,11 +1246,26 @@ public final class NativeAppModel: ObservableObject {
             if previous?.isPrivate != saved.isPrivate, (previous != nil || saved.isPrivate) {
                 NativeWorkspaceWindows.reloadAfterContentPrivacyChange(in: activeStore.rootURL, excluding: self, articleSlugs: [saved.slug])
             }
+            let hasLaterEdits = editor != submitted
+            editor.slug = saved.slug
+            editor.updatedAt = saved.updatedAt
+            if editor.status == submitted.status { editor.status = saved.status }
+            if editor.properties == submitted.properties { editor.properties = saved.properties }
+            // Inbox media may have moved while the user continued typing.
+            for (old, new) in zip(submitted.media, saved.media) where old.url != new.url {
+                if let index = editor.media.firstIndex(of: old) { editor.media[index] = new }
+                editor.body = editor.body.replacingOccurrences(of: old.url, with: new.url)
+            }
+            if editor.banner == submitted.banner { editor.banner = saved.banner }
+            if editor.body == submitted.body { editor.body = saved.body }
+            editorOriginalArticle = saved
+            pendingNewArticleFolderPath = nil
+            pendingEditorMediaCleanup.removeAll { cleanupCandidates.contains($0) }
+            discardUnreferencedMedia(cleanupCandidates)
+            scheduleBackup()
             if saved.isPrivate, !privacyModeEnabled {
-                editorOriginalArticle = saved
-                concealPrivateContent(articleSlugs: [saved.slug], preservesEditor: false)
+                concealPrivateContent(articleSlugs: [saved.slug], preservesEditor: hasLaterEdits)
                 schedulePrivacyReload()
-                scheduleBackup()
                 return
             }
             let resourcesChanged = previous == nil
@@ -1254,12 +1276,6 @@ public final class NativeAppModel: ObservableObject {
                 || previous?.media != saved.media
                 || (previous?.body != saved.body
                     && (previous?.body.contains("/media/") == true || saved.body.contains("/media/")))
-            let cleanupCandidates = pendingEditorMediaCleanup
-            pendingEditorMediaCleanup = []
-            editor.slug = saved.slug
-            editor.status = saved.status
-            editor.updatedAt = saved.updatedAt
-            editor.properties = saved.properties
             updateArticleTabs(for: saved.slug, disposition: .currentTab)
             recordRecentArticle(saved.slug)
             selectedSlug = saved.slug
@@ -1267,13 +1283,13 @@ public final class NativeAppModel: ObservableObject {
             selectedArticleRelations = .empty
             articleComments = []
             pendingArticleCommentSelection = nil
-            editorOriginalArticle = saved
-            pendingNewArticleFolderPath = nil
-            editorAutosaveTask?.cancel()
-            editorAutosaveStatus = NativeLocalization.text("已正式保存")
-            discardUnreferencedMedia(cleanupCandidates)
-            scheduleBackup()
-            section = .reader
+            if hasLaterEdits {
+                scheduleEditorAutosave()
+            } else {
+                editorAutosaveTask?.cancel()
+                editorAutosaveStatus = NativeLocalization.text("已正式保存")
+                section = .reader
+            }
             persistArticleNavigationState()
             errorMessage = nil
             schedulePostSaveArticleRefresh(saved, resourcesChanged: resourcesChanged)
@@ -1584,7 +1600,6 @@ public final class NativeAppModel: ObservableObject {
         guard !isPublishingMoment, !isUploadingMedia else { return }
         let submitted = momentDraft
         let submittedID = editingMomentID
-        let startedInPrivacyMode = privacyModeEnabled
         let generation = workspaceGeneration
         let targetStore = store
         let previous = moments.first { $0.id == submittedID }
@@ -1596,15 +1611,17 @@ public final class NativeAppModel: ObservableObject {
             do {
                 let saved: NativeMoment
                 if let submittedID {
+                    guard let version = submitted.baseUpdatedAt else { throw NativeStoreError.conflict }
                     saved = try await targetStore.updateMoment(
                         id: submittedID,
                         text: submitted.text,
                         textRuns: submitted.textRuns,
                         images: submitted.images,
+                        expectedUpdatedAt: version,
                         isPrivate: submitted.isPrivate
                     )
-                    guard generation == workspaceGeneration else { return }
-                    if let index = moments.firstIndex(where: { $0.id == saved.id }) {
+                    guard targetStore === store else { return }
+                    if generation == workspaceGeneration, let index = moments.firstIndex(where: { $0.id == saved.id }) {
                         if saved.isPrivate, !privacyModeEnabled {
                             moments.remove(at: index)
                         } else {
@@ -1618,16 +1635,24 @@ public final class NativeAppModel: ObservableObject {
                         images: submitted.images,
                         isPrivate: submitted.isPrivate
                     )
-                    guard generation == workspaceGeneration else { return }
-                    if privacyModeEnabled || !saved.isPrivate { moments.insert(saved, at: 0) }
+                    guard targetStore === store else { return }
+                    if generation == workspaceGeneration, privacyModeEnabled || !saved.isPrivate {
+                        moments.insert(saved, at: 0)
+                    }
                 }
-                if submitted.isPrivate, startedInPrivacyMode, !privacyModeEnabled,
-                   let hiddenDraft = concealedMomentDrafts.removeValue(forKey: submittedID ?? "") {
-                    if hiddenDraft != submitted { concealedMomentDrafts[saved.id] = hiddenDraft }
+                // Visibility changes cancel view refreshes, not the committed write.
+                scheduleBackup()
+                if generation != workspaceGeneration, submitted.isPrivate || submittedID != nil,
+                   var hiddenDraft = concealedMomentDrafts.removeValue(forKey: submittedID ?? "") {
+                    if hiddenDraft != submitted {
+                        hiddenDraft.baseUpdatedAt = saved.updatedAt
+                        concealedMomentDrafts[saved.id] = hiddenDraft
+                    }
                 } else if editingMomentID == submittedID, momentDraft == submitted {
                     editingMomentID = nil
                     momentDraft = NativeMomentDraft()
                 } else if editingMomentID == submittedID, !momentDraft.isEmpty {
+                    momentDraft.baseUpdatedAt = saved.updatedAt
                     if !saved.isPrivate || privacyModeEnabled {
                         editingMomentID = saved.id
                     } else {
@@ -1646,10 +1671,13 @@ public final class NativeAppModel: ObservableObject {
                     NativeWorkspaceWindows.reloadAfterContentPrivacyChange(in: store.rootURL, excluding: self, momentIDs: [saved.id])
                 }
                 if saved.isPrivate, !privacyModeEnabled { invalidateContentPreviews() }
+                guard generation == workspaceGeneration else {
+                    schedulePrivacyReload()
+                    return
+                }
                 try await reloadMomentFeed(refreshesFacets: true)
                 try await refreshActivity()
                 guard generation == workspaceGeneration else { return }
-                scheduleBackup()
                 errorMessage = nil
                 recordFirstPartyModuleEvent(
                     moduleID: PublishingFirstPartyModule.id,
@@ -1901,7 +1929,12 @@ public final class NativeAppModel: ObservableObject {
     private func discardArticleAutosaves(draftKey: String, newerThan timestamp: String?) {
         let sourceStore = store
         Task {
-            try? await sourceStore.discardArticleAutosaves(draftKey: draftKey, newerThan: timestamp)
+            do {
+                try await sourceStore.discardArticleAutosaves(draftKey: draftKey, newerThan: timestamp)
+                if sourceStore === store { scheduleBackup() }
+            } catch {
+                if sourceStore === store { errorMessage = error.localizedDescription }
+            }
         }
     }
 

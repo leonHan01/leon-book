@@ -153,8 +153,17 @@ extension LocalBlogStore {
         let paths = try normalizedTopLevelWorkspacePaths(requestedPaths)
         guard !paths.isEmpty else { return NativeMarkdownSyncResult() }
 
+        // A folder can look empty while private articles are hidden. Check the
+        // actual subtree before moving any member of this batch to the Trash.
+        let hiddenSources = try hiddenWorkspaceSources()
+        let caseSensitive = (try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames == true
+        let hiddenPaths = hiddenSources.map { caseSensitive ? $0.path : $0.path.lowercased() }
         for path in paths {
             let url = root.appendingPathComponent(path).standardizedFileURL
+            let target = caseSensitive ? url.path : url.path.lowercased()
+            guard !hiddenPaths.contains(where: { $0 == target || $0.hasPrefix(target + "/") }) else {
+                throw NativeStoreError.fileSystem(NativeLocalization.text("所选项目包含隐藏的文章，请先显示私密内容并核对后再删除。"))
+            }
             let resolved = url.resolvingSymlinksInPath()
             guard Self.workspaceURL(url, isInside: root),
                   Self.workspaceURL(resolved, isInside: root),
@@ -178,6 +187,18 @@ extension LocalBlogStore {
             if let storeError = error as? NativeStoreError { throw storeError }
             throw NativeStoreError.fileSystem(NativeLocalization.text("无法移入 macOS 废纸篓：\(error.localizedDescription)"))
         }
+    }
+
+    private func hiddenWorkspaceSources() throws -> [URL] {
+        guard !showsPrivateContent else { return [] }
+        let root = articlesURL.standardizedFileURL.resolvingSymlinksInPath()
+        var hidden: [URL] = []
+        try db().query("SELECT source_relative_path FROM articles WHERE is_private = 1 AND deleted_at IS NULL") { row in
+            if let path = row.text(at: 0) {
+                hidden.append(root.appendingPathComponent(path).standardizedFileURL)
+            }
+        }
+        return hidden
     }
 
     private static func workspaceResourceRecords(

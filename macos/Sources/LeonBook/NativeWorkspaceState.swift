@@ -36,6 +36,7 @@ struct NativeTrashItem: Hashable, Identifiable {
 }
 
 struct NativeMomentDraft: Equatable {
+    var baseUpdatedAt: String?
     var text = ""
     var textRuns: [NativeMomentTextRun] = []
     var images: [NativeMedia] = []

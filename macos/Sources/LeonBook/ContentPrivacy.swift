@@ -84,7 +84,7 @@ extension LocalBlogStore {
         GROUP BY ref.normalized_url
         HAVING COALESCE(MIN(CASE WHEN ref.owner_type IN ('article', 'moment', 'answer')
                                 THEN COALESCE(a.is_private, m.is_private, q.is_private, 0) END),
-                        MAX(CASE WHEN ref.owner_type IN ('upload', 'privateRevision') OR a.is_private = 1
+                        MAX(CASE WHEN ref.owner_type IN ('upload', 'privateRevision', 'privateOrigin') OR a.is_private = 1
                                  THEN 1 ELSE 0 END)) = 1
         """, values: path.map { [.text(normalizeMediaURL($0))] } ?? [], checkingCancellation: true) { row in
             if let url = row.text(at: 0) { hidden.insert(url) }

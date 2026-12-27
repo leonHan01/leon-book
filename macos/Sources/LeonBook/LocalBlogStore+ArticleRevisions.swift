@@ -127,20 +127,21 @@ extension LocalBlogStore {
     public func discardArticleAutosaves(draftKey: String, newerThan timestamp: String? = nil) throws {
         try prepare()
         let safeDraftKey = try requireSafeSegment(draftKey, label: "自动保存标识")
+        var predicate = "draft_key = ? AND reason = ?"
+        var values: [SQLiteValue] = [.text(safeDraftKey), .text(NativeArticleRevisionReason.autosave.rawValue)]
         if let timestamp {
-            try db().execute(
-                "DELETE FROM article_revisions WHERE draft_key = ? AND reason = ? AND updated_at > ?",
-                values: [
-                    .text(safeDraftKey),
-                    .text(NativeArticleRevisionReason.autosave.rawValue),
-                    .text(timestamp),
-                ]
-            )
-        } else {
-            try db().execute(
-                "DELETE FROM article_revisions WHERE draft_key = ? AND reason = ?",
-                values: [.text(safeDraftKey), .text(NativeArticleRevisionReason.autosave.rawValue)]
-            )
+            predicate += " AND updated_at > ?"
+            values.append(.text(timestamp))
+        }
+        let database = try db()
+        try database.transaction {
+            // Remember explicit discards even if sidecar sync is currently off.
+            try database.execute("""
+                INSERT OR REPLACE INTO portable_sidecar_tombstones(kind, record_id, deleted_at)
+                SELECT 'revision', sync_id, MAX(updated_at, ?) FROM article_revisions
+                WHERE sync_id IS NOT NULL AND \(predicate)
+                """, values: [.text(self.timestamp(from: Date()))] + values)
+            try database.execute("DELETE FROM article_revisions WHERE \(predicate)", values: values)
         }
     }
 

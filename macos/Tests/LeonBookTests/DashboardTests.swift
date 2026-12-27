@@ -12,6 +12,77 @@ private func dashboardExpect(_ condition: Bool, _ message: String) throws {
 }
 
 final class DashboardTests {
+    func testUsageStatisticsRangesAndFilters() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        calendar.firstWeekday = 2
+        let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 10, hour: 12))!
+        func day(_ key: String, _ events: [ActivityKind]) -> NativeActivityDay {
+            var result = NativeActivityDay(date: key)
+            for kind in events { result.record(kind, hour: 9) }
+            return result
+        }
+        let activity = [
+            day("2026-03-03", [.other]),
+            day("2026-03-04", [.articleEdited]),
+            day("2026-03-07", [.momentPublished]),
+            day("2026-03-08", [.articleEdited, .imageUploaded, .articleEdited]),
+            day("2026-03-09", [.momentEdited]),
+            day("2026-03-11", [.articlePublished]),
+        ]
+        let week = UsageStatistics(activity: activity, period: .week, now: now, calendar: calendar)
+        try dashboardExpect(week.trend.map(\.count) == [1, 0, 0, 1, 3, 1, 0], "local days must include gaps and today across DST")
+        try dashboardExpect(week.total == 6 && week.activeDays == 4 && week.peakDay == 3 && week.longestStreak == 3,
+                            "summaries must use days in the selected window")
+        try dashboardExpect(week.weekdays == [1, 0, 1, 0, 0, 1, 3] && week.hours[9] == 6, "honor first weekday and local hour")
+        let edits = UsageStatistics(activity: activity, period: .week, filter: .articleEdited, now: now, calendar: calendar)
+        try dashboardExpect(edits.kinds == [.articleEdited: 3] && edits.hours[9] == 3 && edits.longestStreak == 1,
+                            "filter must apply to every chart")
+        let year = UsageStatistics(activity: activity, period: .year, now: now, calendar: calendar)
+        try dashboardExpect(year.trend.count == 13 && year.trend.last?.count == 7 && year.total == 7,
+                            "partial months at both ends of the year must remain distinct")
+        let empty = UsageStatistics(activity: [], period: .quarter, now: now, calendar: calendar)
+        try dashboardExpect(empty.total == 0 && empty.longestStreak == 0 && empty.trend.count == 90, "empty period")
+    }
+
+    func testUsageStatisticsStore() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        try await store.prepare()
+        let now = Date()
+        let today = Calendar.current.startOfDay(for: now)
+        try await store.recordActivityEvent(type: "image_published", at: today)
+        try await store.recordActivityEvent(type: "unrecognized", at: today)
+        let days = try await store.listActivity(since: now)
+        let report = UsageStatistics(activity: days, period: .month, now: now)
+        try dashboardExpect(days.count == 1 && days[0].count == 2 && report.total == 2 && report.trend.count == 30,
+                            "heatmap and report must share the same totals")
+        try dashboardExpect(report.hours[Calendar.current.component(.hour, from: today)] == 2 &&
+                            report.kinds == [.imageUploaded: 1, .other: 1], "preserve unknown event types and midnight")
+        try await store.recordActivityEvent(type: "image_published", at: today)
+        let refreshed = try await store.listActivity(since: now)
+        let images = UsageStatistics(activity: refreshed, period: .month, filter: .imageUploaded, now: now)
+        try dashboardExpect(refreshed.first?.count == 3 && images.total == 2 && days.first?.count == 2,
+                            "refreshing a day must include new events exactly once and preserve the previous snapshot")
+        await store.closeForRestore()
+    }
+
+    func testUsageStatisticsArticlePrivacy() throws {
+        let articles = [0, 500, 1000, 2000, 5000, 9000].enumerated().map { index, words in
+            NativeArticleSummary(banner: nil, category: index == 5 ? "Hidden" : "Notes", excerpt: "",
+                                 pageViews: index, publishedAt: nil, slug: "note-\(index)", status: .draft,
+                                 tags: [], title: "Note \(index)", updatedAt: "", wordCount: words, isPrivate: index == 5)
+        }
+        let visible = ArticleUsageStatistics(articles: articles, showsPrivate: false)
+        try dashboardExpect(visible.wordCount == 8500 && visible.views == 10 && visible.readCount == 4 &&
+                            visible.lengths == [1, 1, 1, 1, 1], "count word boundaries and exclude hidden articles")
+        try dashboardExpect(visible.topCategories.map(\.name) == ["Notes"] && visible.topArticles.first?.name == "Note 4",
+                            "private titles and categories must not appear")
+        let all = ArticleUsageStatistics(articles: articles, showsPrivate: true)
+        try dashboardExpect(all.articleCount == 6 && all.topArticles.map(\.count) == [5, 4, 3, 2, 1], "sort by views and skip unread articles")
+    }
+
     func testGridSnappingWrappingAndLegacyDimensions() throws {
         let metrics = NativeDashboardGridMetrics(width: 1_080)
         let frames = metrics.frames(for: [

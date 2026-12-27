@@ -87,8 +87,21 @@ public enum FirstPartyBackupLocationPolicy {
     }
 
     public static func isSameOrDescendant(_ candidate: URL, of parent: URL) -> Bool {
-        let candidatePath = candidate.standardizedFileURL.resolvingSymlinksInPath().path
-        let parentPath = parent.standardizedFileURL.resolvingSymlinksInPath().path
-        return candidatePath == parentPath || candidatePath.hasPrefix(parentPath + "/")
+        // Foundation may leave a missing destination under a different alias
+        // (e.g. /private/tmp vs /tmp). Resolve the nearest existing ancestor.
+        func resolvedPath(_ url: URL) -> String {
+            var current = url.standardizedFileURL
+            var missing: [String] = []
+            while current.path != "/" && !FileManager.default.fileExists(atPath: current.path) {
+                missing.append(current.lastPathComponent)
+                current.deleteLastPathComponent()
+            }
+            return missing.reversed().reduce(current.resolvingSymlinksInPath()) {
+                $0.appendingPathComponent($1, isDirectory: true)
+            }.path
+        }
+        let candidatePath = resolvedPath(candidate)
+        let parentPath = resolvedPath(parent)
+        return candidatePath == parentPath || candidatePath.hasPrefix(parentPath == "/" ? "/" : parentPath + "/")
     }
 }

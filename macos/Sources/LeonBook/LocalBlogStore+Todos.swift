@@ -50,7 +50,7 @@ extension LocalBlogStore {
         return try mutateTodo(id: id, revision: expectedRevision, assignments: "deleted_at = NULL", values: [], restoring: true)
     }
 
-    private var todoSelect: String { "SELECT id, title, notes, priority, due_day, completed_at, created_at, updated_at, revision, deleted_at FROM todos" }
+    var todoSelect: String { "SELECT id, title, notes, priority, due_day, completed_at, created_at, updated_at, revision, deleted_at FROM todos" }
 
     private func readTodo(id: String, includesDeleted: Bool) throws -> TodoItem {
         var item: TodoItem?
@@ -59,7 +59,7 @@ extension LocalBlogStore {
         return item
     }
 
-    private func decodeTodo(_ row: SQLiteRow) -> TodoItem {
+    func decodeTodo(_ row: SQLiteRow) -> TodoItem {
         TodoItem(id: row.text(at: 0) ?? "", title: row.text(at: 1) ?? "", notes: row.text(at: 2) ?? "",
                  priority: TodoPriority(rawValue: row.integer(at: 3) ?? 1) ?? .normal, dueDay: row.text(at: 4), completedAt: row.text(at: 5),
                  createdAt: row.text(at: 6) ?? "", updatedAt: row.text(at: 7) ?? "", revision: row.integer(at: 8) ?? 1, deletedAt: row.text(at: 9))

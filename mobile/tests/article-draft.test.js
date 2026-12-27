@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { autosaveArticleDraft } from '../src/article-draft.js';
+import { autosaveArticleDraft, selectArticleDraft } from '../src/article-draft.js';
 
 test('explicit save stops outstanding autosaves before removing the draft', async () => {
   let read = 'first edit';
@@ -57,4 +57,19 @@ test('a failed draft write keeps the editor dirty and can be retried', async () 
   offlineStorageFailure = false;
   assert.equal(await draft.flush(), true);
   assert.equal(draft.hasUnsavedChanges(), false);
+});
+
+test('editing a public article keeps hidden drafts separate and resumes the visible draft', () => {
+  const id = 'article:note';
+  const hidden = { id, isPrivate: true };
+  const drafts = new Map([[id, hidden]]);
+  const select = () => selectArticleDraft(id, drafts, draft => !draft.isPrivate, () => 'fresh');
+  const first = select();
+  assert.notEqual(first.id, id);
+  assert.equal(first.restored, null);
+  const visible = { id: first.id, body: 'new text' };
+  drafts.set(first.id, visible);
+  assert.equal(select().restored, visible);
+  assert.equal(drafts.get(id), hidden);
+  assert.equal(selectArticleDraft(id, drafts, () => true).restored, hidden);
 });

@@ -548,7 +548,7 @@ struct ActivityHeatmapView: View {
         var currentDay = firstCalendarDay
 
         while currentDay <= today {
-            let date = dateKey(currentDay, calendar: calendar)
+            let date = NativeActivityDay.key(for: currentDay, calendar: calendar)
             days.append(HeatmapDay(date: date, count: activityByDate[date] ?? 0, tracked: currentDay >= firstTrackedDay))
             currentDay = calendar.date(byAdding: .day, value: 1, to: currentDay) ?? today.addingTimeInterval(24 * 60 * 60)
         }
@@ -572,7 +572,7 @@ struct ActivityHeatmapView: View {
                         Text("创作活动")
                             .font(.system(size: 14, weight: .semibold))
                     }
-                    Text("发布文章、编辑文章或上传图片时留下记录")
+                    Text("记录文章和微博的发布、编辑及图片上传")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -695,10 +695,6 @@ struct ActivityHeatmapView: View {
         }
     }
 
-    private func dateKey(_ date: Date, calendar: Calendar) -> String {
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
-    }
 }
 
 private struct HeatmapDay: Identifiable, Equatable {

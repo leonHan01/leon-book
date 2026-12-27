@@ -949,9 +949,20 @@ public enum NativeArticleTag {
 
 public struct NativeActivityDay: Hashable, Identifiable {
     public let date: String
-    public let count: Int
+    public private(set) var count = 0
+    private(set) var hoursByKind: [ActivityKind: [Int: Int]] = [:]
 
     public var id: String { date }
+
+    mutating func record(_ kind: ActivityKind, hour: Int) {
+        hoursByKind[kind, default: [:]][hour, default: 0] += 1
+        count += 1
+    }
+
+    static func key(for date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+    }
 }
 
 public struct NativeArticle: Codable, Hashable, Identifiable {

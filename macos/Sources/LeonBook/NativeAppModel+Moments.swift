@@ -190,7 +190,12 @@ extension NativeAppModel {
             discardUnreferencedMedia(momentDraft.images)
         }
         editingMomentID = moment.id
-        momentDraft = concealedMomentDrafts.removeValue(forKey: moment.id) ?? editableMomentDraft(from: moment)
+        if let draft = concealedMomentDrafts.removeValue(forKey: moment.id) {
+            momentDraft = draft
+        } else {
+            momentDraft = editableMomentDraft(from: moment)
+            momentDraft.baseUpdatedAt = moment.updatedAt
+        }
         momentComposer.saveMessage = nil
         errorMessage = nil
         momentComposer.focusRequested.send()

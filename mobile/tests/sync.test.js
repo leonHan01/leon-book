@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canChangeTodoCompletion, completeTodo, editableFields, mergeEditorFields, saveEditor } from '../src/editor.js';
+import { canChangeTodoCompletion, completeTodo, copyFields, editableFields, mergeEditorFields, saveEditor } from '../src/editor.js';
 import { emptyState, parsePairing, request, resolveEdit, SyncEngine, upgradeSyncState } from '../src/sync.js';
 
 const pairing = { url: 'https://mac.local:8765', token: 'a'.repeat(43), workspaceID: 'b'.repeat(64) };
@@ -436,4 +436,35 @@ test('a stale edit queued by an older client requires reconciliation before any 
   }).run();
   assert.equal(synced.outbox[0].error.code, 'workspace_restored');
   assert.equal(synced.articles[0].body, 'old plus offline changes');
+});
+
+test('a conflict copy respects both cached and newly fetched privacy', () => {
+  for (const kind of ['articles', 'moments']) {
+    for (const [local, latest] of [[{ remoteIsPrivate: true }, null], [{}, { isPrivate: true }], [{ isPrivate: true }, {}]]) {
+      const fields = copyFields(kind, { ...local, title: 'title', body: 'body', text: 'text' }, latest);
+      const result = saveEditor(emptyState(), kind, null, fields);
+      assert.equal(result[kind][0].isPrivate, true);
+      assert.equal(result.outbox[0].params.isPrivate, true);
+    }
+  }
+});
+
+test('failed post-restore todo pull blocks both editing and completing a reused revision', async () => {
+  let state = { ...makeState(), syncGeneration: 'initial' };
+  let offline = true;
+  const rpc = async (action, args) => {
+    if (action === 'hello') return { workspaceID: pairing.workspaceID, generation: 'new' };
+    assert.notEqual(action, 'push');
+    if (args.method === 'todos.list' && offline) throw new Error('offline');
+    const items = args.method === 'todos.list' ? [{ ...todo, title: 'restored' }] : [];
+    return { result: { items, total: items.length, hasMore: false, snapshot: 'ok' } };
+  };
+  const run = () => new SyncEngine(state, async next => { state = next; }, rpc).run();
+  await assert.rejects(run(), /offline/);
+  assert.throws(() => saveEditor(state, 'todos', todo, drafts), /尚未刷新/);
+  assert.throws(() => completeTodo(state, state.todos[0], 'today'), /尚未刷新/);
+  offline = false;
+  await run();
+  assert.equal(state.todos[0].title, 'restored');
+  assert.equal(completeTodo(state, state.todos[0], 'today').outbox.length, 1);
 });

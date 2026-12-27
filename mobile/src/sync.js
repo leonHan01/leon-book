@@ -141,7 +141,8 @@ export function queueEdit(state, kind, key, method, params, preview, uuid, { fil
   if (previous && previous.method !== method) {
     throw new Error('请先同步这条内容，再执行下一项操作。');
   }
-  const next = structuredClone(state);
+  const next = { ...state };
+  params = { ...params };
   const op = previous
     ? { ...previous, params }
     : { id: uuid(), kind, key, method, params, attempted: false };
@@ -158,7 +159,7 @@ export function queueEdit(state, kind, key, method, params, preview, uuid, { fil
 }
 
 export function resolveEdit(state, op, remote) {
-  const next = structuredClone(state);
+  const next = { ...state };
   next.outbox = next.outbox.filter(item => item.id !== op.id);
   next[op.kind] = next[op.kind].filter(item => keyOf(op.kind, item) !== op.key);
   if (remote) next[op.kind].unshift(remote);
@@ -225,6 +226,12 @@ function sameValue(a, b) {
   return true;
 }
 
+// Only the operation being acknowledged changes. Preserve immutable records and
+// attachment references so IndexedDB can skip them in the same transaction.
+function editingOperation(state, id) {
+  return { ...state, outbox: state.outbox.map(op => op.id === id ? { ...op } : op) };
+}
+
 export class SyncEngine {
   constructor(state, persist, rpc) {
     this.state = state;
@@ -239,19 +246,17 @@ export class SyncEngine {
     const generation = identity.generation;
     if (this.state.syncGeneration && !generation) throw new Error('请升级 Mac 同步服务后再同步。');
     if (generation && generation !== this.state.syncGeneration) {
-      const next = structuredClone(this.state);
+      const next = { ...this.state };
       const wasRestored = Boolean(next.syncGeneration) || generation !== 'initial';
       if (wasRestored) {
         // Persist invalidation together with the generation, even if this pull
         // fails or the app closes before the first article is downloaded.
-        const pending = new Set(next.outbox.filter(op => op.kind === 'articles').map(op => op.key));
-        for (const article of next.articles) {
-          if (!pending.has(article.slug)) article.needsRefresh = true;
+        for (const kind of collections) {
+          const pending = new Set(next.outbox.filter(op => op.kind === kind).map(op => op.key));
+          next[kind] = next[kind].map(item => pending.has(keyOf(kind, item))
+            ? item : { ...item, needsRefresh: true });
         }
-        for (const op of next.outbox) {
-          op.error = restored;
-          delete op.transferError;
-        }
+        next.outbox = next.outbox.map(({ transferError, ...op }) => ({ ...op, error: restored }));
       }
       next.syncGeneration = generation;
       await this.commit(next, { clearAttachments: wasRestored });
@@ -264,12 +269,12 @@ export class SyncEngine {
     // Flush each operation and durably acknowledge it before sending the next.
     for (const original of [...this.state.outbox]) {
       if (original.error || (onlyOperationID && original.id !== onlyOperationID)) continue;
-      let next = structuredClone(this.state);
+      let next = editingOperation(this.state, original.id);
       let upgrade;
       const local = this.state[original.kind].find(item => keyOf(original.kind, item) === original.key);
       // Earlier clients could queue an edit from an invalidated cache.
       // Keep the local preview for manual reconciliation, never push it blindly.
-      if (original.method === 'articles.update' && local?.needsRefresh) {
+      if (local?.needsRefresh && !original.method.endsWith('.create')) {
         const stale = next.outbox.find(op => op.id === original.id);
         stale.error = restored;
         delete stale.transferError;
@@ -300,12 +305,12 @@ export class SyncEngine {
           ...(original.files?.length ? { files: original.files } : {}),
         });
       } catch (error) {
-        next = structuredClone(this.state);
+        next = editingOperation(this.state, original.id);
         next.outbox.find(op => op.id === original.id).transferError = error.message || '发送中断，请重试。';
         await this.commit(next);
         throw error;
       }
-      next = structuredClone(this.state);
+      next = editingOperation(this.state, original.id);
       if (response.error) {
         const rejected = next.outbox.find(op => op.id === original.id);
         rejected.error = response.error;
@@ -356,7 +361,14 @@ export class SyncEngine {
         return isPrivate !== undefined && isPrivate !== (item.remoteIsPrivate === true)
           ? { ...item, remoteIsPrivate: isPrivate } : item;
       });
-      const merged = [...previews, ...records.filter(item => !pending.has(keyOf(kind, item)))];
+      const existing = new Map(this.state[kind].map(item => [keyOf(kind, item), item]));
+      const merged = [...previews];
+      for (const item of records) {
+        const key = keyOf(kind, item);
+        if (pending.has(key)) continue;
+        const old = existing.get(key);
+        merged.push(sameValue(old, item) ? old : item);
+      }
       let nextFolders = this.state.articleFolders;
       let foldersUpdated = false;
       if (kind === 'articles' && identity.supportsArticleFolders) {
@@ -373,7 +385,8 @@ export class SyncEngine {
           if (error.code === 'workspace_restored') break;
         }
       }
-      if (sameValue(this.state[kind], merged) && !foldersUpdated) continue;
+      const unchanged = merged.length === this.state[kind].length && merged.every((item, i) => item === this.state[kind][i]);
+      if (unchanged && !foldersUpdated) continue;
       const next = { ...this.state, [kind]: merged, ...(foldersUpdated ? { articleFolders: nextFolders } : {}) };
       await this.commit(next);
     }

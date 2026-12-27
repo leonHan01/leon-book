@@ -146,9 +146,21 @@ extension LocalBlogStore {
             comments.append(try decodeArticleComment(row))
         }
 
+        // Cap retained snapshot data before decoding. The repository then
+        // accounts for the complete envelope and merged history on disk.
         var revisions: [NativeArticleRevision] = []
-        try db().query(revisionSelect + " ORDER BY updated_at DESC, id DESC") { row in
-            revisions.append(try decodeArticleRevision(row))
+        var remaining = NativePortableSidecarRepository.maximumFileSize
+        enum HistoryLimit: Error { case reached }
+        do {
+            try db().query(revisionSelect + " ORDER BY updated_at DESC, id DESC LIMIT 5000") { row in
+                let size = row.byteCount(at: 5) // snapshot_json
+                guard size <= NativePortableSidecarRepository.maximumFileSize else { return }
+                guard size <= remaining else { throw HistoryLimit.reached }
+                remaining -= size
+                revisions.append(try decodeArticleRevision(row))
+            }
+        } catch HistoryLimit.reached {
+            // Older revisions remain available in SQLite.
         }
 
         var bookmarks: [NativeBookmark] = []
@@ -166,6 +178,7 @@ extension LocalBlogStore {
             comments: comments,
             commentTombstones: commentTombstones,
             revisions: revisions.map(NativePortableRevisionRecord.init),
+            revisionTombstones: try portableSidecarTombstones(kind: "revision"),
             bookmarks: bookmarks,
             bookmarkTombstones: bookmarkTombstones,
             updatedAt: NativeTimestamp.string(from: Date())
@@ -185,7 +198,7 @@ extension LocalBlogStore {
                 try importPortableComments(comments, articleSlugs: articleSlugs, result: &result)
             }
             if let revisions = state.revisions {
-                try importPortableRevisions(revisions.records, result: &result)
+                try importPortableRevisions(revisions, result: &result)
             }
             if let bookmarks = state.bookmarks {
                 try importPortableBookmarks(bookmarks, result: &result)
@@ -288,10 +301,20 @@ extension LocalBlogStore {
     }
 
     private func importPortableRevisions(
-        _ revisions: [NativePortableRevisionRecord],
+        _ archive: NativePortableCollection<NativePortableRevisionRecord>,
         result: inout NativePortableSidecarImportResult
     ) throws {
-        for revision in revisions.prefix(5_000) {
+        let database = try db()
+        for deletion in archive.tombstones {
+            guard let id = try? requireSafeSegment(deletion.id, label: "版本同步标识") else { continue }
+            try recordPortableSidecarTombstone(kind: "revision", id: id, deletedAt: deletion.deletedAt)
+            try database.execute("DELETE FROM article_revisions WHERE sync_id = ? AND reason = ? AND updated_at <= ?",
+                                 values: [.text(id), .text(NativeArticleRevisionReason.autosave.rawValue), .text(deletion.deletedAt)])
+            result.deletedRevisionCount += try database.integer("SELECT changes()") ?? 0
+        }
+        let discarded = Dictionary(uniqueKeysWithValues: try portableSidecarTombstones(kind: "revision").map { ($0.id, $0.deletedAt) })
+        for revision in archive.records.prefix(5_000) {
+            if let date = discarded[revision.id], revision.updatedAt <= date { continue }
             guard let safeSyncID = try? requireSafeSegment(revision.id, label: "版本同步标识"),
                   let safeDraftKey = try? requireSafeSegment(revision.draftKey, label: "版本草稿标识") else {
                 continue

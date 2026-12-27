@@ -1,3 +1,16 @@
+// A private draft must neither block the public editor nor be overwritten by it.
+export function selectArticleDraft(id, drafts, visible, uuid) {
+  const restored = drafts.get(id);
+  if (!restored || visible(restored)) return { id, restored };
+  const prefix = 'alternate:' + encodeURIComponent(id) + ':';
+  if (id !== 'new') {
+    for (const draft of drafts.values()) {
+      if (draft.id.startsWith(prefix) && visible(draft)) return { id: draft.id, restored: draft };
+    }
+  }
+  return { id: prefix + uuid(), restored: null };
+}
+
 export function autosaveArticleDraft(snapshot, persist, status, restored) {
   let timer, writing, revision = 0, savedRevision = 0, paused = false;
   status(restored ? '已恢复本地草稿' : '编辑时会自动保存草稿');

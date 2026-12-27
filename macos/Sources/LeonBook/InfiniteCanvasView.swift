@@ -52,6 +52,8 @@ final class InfiniteCanvasWriter {
     var latestDocument: InfiniteCanvasDocument
     var pending: InfiniteCanvasDocument?
     private var validationFailure: Error?
+    private var editTimer: Task<Void, Never>?
+    var hasPendingEdits: Bool { editTimer != nil || pending != nil }
     var failure: Error?
     var task: Task<Void, Never>?
     var onSave: ((InfiniteCanvasSnapshot, Bool) -> Void)?
@@ -73,9 +75,41 @@ final class InfiniteCanvasWriter {
         }
     }
 
+    func edit(field: String, itemID: String, value: String) throws {
+        switch field {
+        case "title":
+            latestDocument.leonbook.title = value
+        case "text":
+            guard let index = latestDocument.nodes.firstIndex(where: { $0.id == itemID && $0.type == "text" && $0.leonbook == nil }) else {
+                throw InfiniteCanvasError.conflict
+            }
+            latestDocument.nodes[index].text = value
+        case "label":
+            if let index = latestDocument.edges.firstIndex(where: { $0.id == itemID }) {
+                latestDocument.edges[index].label = value
+            } else if let index = latestDocument.nodes.firstIndex(where: { $0.id == itemID }) {
+                latestDocument.nodes[index].label = value
+            } else { throw InfiniteCanvasError.conflict }
+        default: throw InfiniteCanvasError.conflict
+        }
+        editTimer?.cancel()
+        editTimer = Task {
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            commitEdits()
+        }
+    }
+
+    func commitEdits() {
+        guard editTimer != nil else { return }
+        enqueue(latestDocument)
+    }
+
     func enqueue(_ document: InfiniteCanvasDocument) {
+        let edited = editTimer != nil
+        editTimer?.cancel()
+        editTimer = nil
         validationFailure = nil
-        if document == latestDocument && failure == nil {
+        if !edited && document == latestDocument && failure == nil {
             if task == nil { onSave?(snapshot, false) }
             return
         }
@@ -111,7 +145,10 @@ final class InfiniteCanvasWriter {
     }
 
     func flush() async throws {
-        while let task { await task.value }
+        repeat {
+            commitEdits()
+            if let task { await task.value }
+        } while task != nil || editTimer != nil
         if let validationFailure { throw validationFailure }
         if let failure { throw failure }
     }
@@ -168,6 +205,7 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         // Every committed interaction has already reached the writer, which finishes
         // independently of the view. Do not cancel pending disk writes on navigation.
+        coordinator.writer?.commitEdits()
         coordinator.webView = nil
         coordinator.resources?.cancelAll()
         coordinator.resources = nil
@@ -244,10 +282,15 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
             guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.host == "app",
                   message.frameInfo.request.url?.scheme == "leoncanvas",
                   let payload = message.body as? [String: Any], let type = payload["type"] as? String else { return }
-            if type == "save", let raw = payload["document"] as? String, let writer {
+            if (type == "save" || type == "edit"), let writer {
                 do {
                     guard let id = payload["id"] as? String, [writer.originalID, writer.snapshot.id].contains(id) else { return }
-                    try writer.enqueueJSON(raw)
+                    if type == "edit", let field = payload["field"] as? String,
+                       let itemID = payload["itemID"] as? String, let value = payload["value"] as? String {
+                        try writer.edit(field: field, itemID: itemID, value: value)
+                    } else if let raw = payload["document"] as? String {
+                        try writer.enqueueJSON(raw)
+                    }
                 } catch { send("error", ["message": error.localizedDescription]) }
                 return
             }
@@ -381,7 +424,7 @@ struct InfiniteCanvasWebView: NSViewRepresentable {
             writer.onSave = { [weak self, weak writer] snapshot, forked in
                 guard let self, self.writer === writer else { return }
                 self.onSave()
-                self.send("saved", ["id": snapshot.id, "title": snapshot.document.leonbook.title, "forked": forked, "pending": writer?.pending != nil])
+                self.send("saved", ["id": snapshot.id, "title": snapshot.document.leonbook.title, "forked": forked, "pending": writer?.hasPendingEdits == true])
                 if forked { Task { try? await self.catalog() } }
             }
             writer.onError = { [weak self, weak writer] error in

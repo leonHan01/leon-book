@@ -1,7 +1,7 @@
 import Foundation
 
 extension LocalBlogStore {
-    private static let currentSchemaVersion = 2
+    private static let currentSchemaVersion = 4
 
     func createSchema(in database: SQLiteDatabase) throws {
         if (try database.integer("PRAGMA user_version")) == Self.currentSchemaVersion {
@@ -303,13 +303,45 @@ extension LocalBlogStore {
             ON article_link_references(target_path, source_slug);
         CREATE INDEX IF NOT EXISTS moments_trash_expiry_idx ON moments(delete_expires_at);
 
-        CREATE TRIGGER IF NOT EXISTS media_references_revisions_delete AFTER DELETE ON article_revisions BEGIN
+        DROP TRIGGER IF EXISTS media_references_revisions_delete;
+        CREATE TRIGGER media_references_revisions_delete AFTER DELETE ON article_revisions BEGIN
+            -- Retain privacy independently of file ownership. The marker itself
+            -- does not prevent orphan cleanup or override a live public owner.
+            INSERT OR IGNORE INTO media_references(owner_type, owner_id, normalized_url)
+            SELECT 'privateOrigin', normalized_url, normalized_url FROM media_references
+            WHERE owner_id = old.sync_id AND (owner_type = 'privateRevision'
+                OR (owner_type = 'revision' AND EXISTS (
+                    SELECT 1 FROM articles WHERE slug = COALESCE(old.article_slug, old.draft_key) AND is_private = 1
+                )));
             DELETE FROM media_references WHERE owner_type IN ('revision', 'privateRevision') AND owner_id = old.sync_id;
         END;
+        -- An autosave may replace its snapshot in place without a DELETE.
+        CREATE TRIGGER IF NOT EXISTS media_references_revisions_update BEFORE UPDATE OF snapshot_json ON article_revisions BEGIN
+            INSERT OR IGNORE INTO media_references(owner_type, owner_id, normalized_url)
+            SELECT 'privateOrigin', normalized_url, normalized_url FROM media_references
+            WHERE owner_id = old.sync_id AND (owner_type = 'privateRevision'
+                OR (owner_type = 'revision' AND EXISTS (
+                    SELECT 1 FROM articles WHERE slug = COALESCE(old.article_slug, old.draft_key) AND is_private = 1
+                )));
+        END;
+        -- Older databases may already have dangling revision references.
+        INSERT OR IGNORE INTO media_references(owner_type, owner_id, normalized_url)
+        SELECT 'privateOrigin', normalized_url, normalized_url FROM media_references AS ref
+        WHERE ref.owner_type = 'privateRevision'
+          AND NOT EXISTS (SELECT 1 FROM article_revisions WHERE sync_id = ref.owner_id);
+        DELETE FROM media_references WHERE owner_type IN ('revision', 'privateRevision')
+          AND NOT EXISTS (SELECT 1 FROM article_revisions WHERE sync_id = media_references.owner_id);
         DROP TRIGGER IF EXISTS media_references_articles_delete;
         DROP TRIGGER IF EXISTS media_references_moments_delete;
         DROP TRIGGER IF EXISTS media_references_answers_delete;
         CREATE TRIGGER media_references_articles_delete AFTER DELETE ON articles BEGIN
+            INSERT OR IGNORE INTO media_references(owner_type, owner_id, normalized_url)
+            SELECT 'privateOrigin', normalized_url, normalized_url FROM media_references
+            WHERE old.is_private = 1 AND owner_type = 'article' AND owner_id = old.slug;
+            INSERT OR IGNORE INTO media_references(owner_type, owner_id, normalized_url)
+            SELECT 'privateOrigin', ref.normalized_url, ref.normalized_url FROM article_revisions AS r
+            JOIN media_references AS ref ON ref.owner_id = r.sync_id AND ref.owner_type = 'revision'
+            WHERE old.is_private = 1 AND (r.article_slug = old.slug OR r.draft_key = old.slug);
             DELETE FROM media_references WHERE owner_type = 'article' AND owner_id = old.slug;
         END;
         CREATE TRIGGER media_references_moments_delete AFTER DELETE ON moments BEGIN
@@ -333,7 +365,38 @@ extension LocalBlogStore {
         try createShortSearchSchema(in: database)
         try createQuestionSearchSchema(in: database)
         try createArticleMentionSchema(in: database)
+        try createCollectionVersions(in: database)
         try database.execute("PRAGMA user_version = \(Self.currentSchemaVersion)")
+    }
+
+    // Persistent tokens also observe writes from other windows and the CLI.
+    // Page views are display counters, independent of link identities and ordering.
+    private func createCollectionVersions(in database: SQLiteDatabase) throws {
+        try database.execute("""
+        CREATE INDEX IF NOT EXISTS articles_page_idx ON articles(updated_at DESC, slug DESC) WHERE deleted_at IS NULL;
+        CREATE INDEX IF NOT EXISTS articles_status_page_idx ON articles(status, updated_at DESC, slug DESC) WHERE deleted_at IS NULL;
+        CREATE TABLE IF NOT EXISTS source_verifications(
+            path TEXT PRIMARY KEY, stamp TEXT NOT NULL, hash TEXT NOT NULL, verified_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS collection_versions(name TEXT PRIMARY KEY, token TEXT NOT NULL);
+        """)
+        for table in ["articles", "moments", "moment_comments", "todos", "activity_events"] {
+            let collection = table == "moment_comments" ? "moments" : table
+            try database.execute("INSERT OR IGNORE INTO collection_versions VALUES (?, hex(randomblob(16)))", values: [.text(collection)])
+            let update = table == "articles"
+                ? "UPDATE OF slug, title, category, excerpt, banner_json, status, tags_json, updated_at, published_at, word_count, properties_json, source_relative_path, is_private, deleted_at, body"
+                : "UPDATE"
+            for operation in ["INSERT", update, "DELETE"] {
+                // Appended events are consumed incrementally using their monotonic id.
+                if table == "activity_events" && operation == "INSERT" { continue }
+                let name = operation.split(separator: " ")[0]
+                try database.execute("""
+                CREATE TRIGGER IF NOT EXISTS version_\(table)_\(name) AFTER \(operation) ON \(table) BEGIN
+                    UPDATE collection_versions SET token = hex(randomblob(16)) WHERE name = '\(collection)';
+                END;
+                """)
+            }
+        }
     }
 
     func createQuestionSearchSchema(in database: SQLiteDatabase) throws {

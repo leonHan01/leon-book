@@ -67,6 +67,14 @@
     setStatus('正在保存…');
     post('save', { id: boardID, document: JSON.stringify(doc) });
   }
+  // Send every edit immediately so navigating away cannot discard the last keystroke.
+  // Native code batches writes. Structural changes still send an authoritative snapshot.
+  function saveField(field, value, itemID = '') {
+    if (!boardID || busy) return;
+    if (field === 'title') updateBoardTitle();
+    setStatus('正在保存…');
+    post('edit', { id: boardID, field, value, itemID });
+  }
   function change(action) { checkpoint(); action(); save(); render(); }
   function history(direction) {
     const source = direction < 0 ? undo : redo, target = direction < 0 ? redo : undo;
@@ -310,7 +318,7 @@
       body.classList.add('note'); const textarea = document.createElement('textarea'); textarea.value = node.text || ''; textarea.placeholder = t('写下想法…'); textarea.setAttribute('aria-label', t('便签内容'));
       let editingStarted = false;
       textarea.addEventListener('focus', () => { editingStarted = false; selection = new Set([node.id]); selectedEdge = null; scheduleRender(); });
-      textarea.addEventListener('input', () => { const live = doc.nodes.find(n => n.id === node.id); if (live) { if (!editingStarted) { checkpoint(); editingStarted = true; } live.text = textarea.value; save(); } });
+      textarea.addEventListener('input', () => { const live = doc.nodes.find(n => n.id === node.id); if (live) { if (!editingStarted) { checkpoint(); editingStarted = true; } live.text = textarea.value; saveField('text', live.text, live.id); } });
       body.append(textarea); return;
     }
     if (node.type === 'link') {
@@ -506,7 +514,7 @@
   $('new-board').onclick = $('sidebar-new-board').onclick = $('start').onclick = () => { if (busy) return; save(); setBusy(true); post('create'); };
   $('boards').onchange = () => openBoard($('boards').value);
   $('title').onfocus = () => { if (!titleEditing) checkpoint(); titleEditing = true; };
-  $('title').oninput = () => { doc.leonbook.title = $('title').value || t('未命名画布'); save(); };
+  $('title').oninput = () => { doc.leonbook.title = $('title').value || t('未命名画布'); saveField('title', doc.leonbook.title); };
   $('title').onblur = () => titleEditing = false;
   for (const name of ['import', 'export']) $(name).onclick = () => { document.querySelector('.more').open = false; save(); post(name); };
   $('delete-board').onclick = () => { document.querySelector('.more').open = false; save(); post('delete'); };
@@ -533,7 +541,7 @@
   $('connect').onclick = () => { connecting = { id: [...selection][0], side: 'right' }; toast(t('点击另一张卡片完成连线，Escape 取消。')); render(); };
   $('color').onchange = () => change(() => { for (const node of doc.nodes) if (selection.has(node.id)) node.color = $('color').value; const edge = doc.edges.find(e => e.id === selectedEdge); if (edge) edge.color = $('color').value; });
   $('label').onfocus = checkpoint;
-  $('label').oninput = () => { const item = doc.edges.find(e => e.id === selectedEdge) || doc.nodes.find(n => selection.has(n.id)); if (item) { item.label = $('label').value; save(); render(); } };
+  $('label').oninput = () => { const item = doc.edges.find(e => e.id === selectedEdge) || doc.nodes.find(n => selection.has(n.id)); if (item) { item.label = $('label').value; saveField('label', item.label, item.id); scheduleRender(); } };
   $('zoom-out').onclick = () => { zoomTo(v.zoom * .8); save(); }; $('zoom-in').onclick = () => { zoomTo(v.zoom * 1.25); save(); };
   $('zoom-reset').onclick = () => { zoomTo(1); save(); }; $('fit').onclick = fit;
   $('cancel-url').onclick = () => $('url-dialog').close();

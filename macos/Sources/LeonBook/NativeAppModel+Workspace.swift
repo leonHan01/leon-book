@@ -12,7 +12,7 @@ extension NativeAppModel {
         }
     }
 
-    private func reloadIndexedState() async throws {
+    func reloadIndexedState() async throws {
         let generation = workspaceGeneration
         let navigationRequest = articleNavigationGeneration
         try await reloadArticleLibraryState()
@@ -241,7 +241,7 @@ extension NativeAppModel {
         }
     }
 
-    private func reloadAfterMarkdownSourceChanges(_ result: NativeMarkdownSyncResult) async throws {
+    func reloadAfterMarkdownSourceChanges(_ result: NativeMarkdownSyncResult) async throws {
         let generation = workspaceGeneration
         let navigationRequest = articleNavigationGeneration
         let activeStore = store
@@ -343,6 +343,9 @@ extension NativeAppModel {
     }
 
     func stopMarkdownSourceMonitor() {
+        automationRefreshTask?.cancel()
+        automationRefreshTask = nil
+        pendingAutomationChanges.removeAll()
         markdownSourceEventMonitor?.stop()
         markdownSourceEventMonitor = nil
         markdownSourceSyncTask?.cancel()
@@ -393,7 +396,11 @@ extension NativeAppModel {
         do {
             let result: NativeMarkdownSyncResult
             if changes.requiresFullScan {
-                result = try await store.refreshMarkdownSources()
+                if changes.reloadsResources || !changes.relativePaths.isEmpty || !changes.directoryPrefixes.isEmpty {
+                    result = try await store.refreshMarkdownSources()
+                } else {
+                    result = try await store.verifyMarkdownSources()
+                }
             } else {
                 result = try await store.refreshMarkdownSources(
                     changedRelativePaths: changes.relativePaths,

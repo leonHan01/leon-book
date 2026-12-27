@@ -79,7 +79,7 @@ extension NativeAppModel {
         } else if let result = importResult, result.didChange {
             let count = result.importedCommentCount + result.importedRevisionCount
                 + result.importedBookmarkCount + result.deletedCommentCount
-                + result.deletedBookmarkCount
+                + result.deletedBookmarkCount + result.deletedRevisionCount
             portableSidecarStatus = status.isWritable
                 ? NativeLocalization.text("已合并 \(count) 项并写入 sidecar")
                 : NativeLocalization.text("已从只读 sidecar 导入 \(count) 项")

@@ -340,16 +340,13 @@ extension LocalBlogStore {
         try prepare()
         try Task.checkCancellation()
         let safeSlug = try requireSafeSegment(slug, label: "文章 slug")
-        let database = try db()
-        let dataVersion = try database.integer("PRAGMA data_version") ?? 0
-        let totalChanges = database.totalChanges
+        let version = try collectionVersion("articles")
         let currentPrivacy = showsPrivateContent
 
         let summariesBySlug: [String: NativeArticleSummary]
         let resolver: NativeArticleLinkIdentityIndex
         if let cached = cachedArticleRelationIndex,
-           cached.dataVersion == dataVersion,
-           cached.totalChanges == totalChanges,
+           cached.version == version,
            cached.showsPrivate == currentPrivacy {
             summariesBySlug = cached.summariesBySlug
             resolver = cached.resolver
@@ -359,8 +356,7 @@ extension LocalBlogStore {
             summariesBySlug = Dictionary(uniqueKeysWithValues: summaries.map { ($0.slug, $0) })
             resolver = NativeArticleLinkIdentityIndex(summaries)
             cachedArticleRelationIndex = (
-                dataVersion: dataVersion,
-                totalChanges: totalChanges,
+                version: version,
                 showsPrivate: currentPrivacy,
                 summariesBySlug: summariesBySlug,
                 resolver: resolver
@@ -395,10 +391,28 @@ extension LocalBlogStore {
         }
         try Task.checkCancellation()
 
+        // Hydrate volatile counters only for the links that are actually returned.
+        let slugs = Array(Set(outgoing.map(\.slug) + incoming.map(\.slug) + unlinkedMentions.map(\.id)))
+        var counts: [String: Int] = [:]
+        for start in stride(from: 0, to: slugs.count, by: 200) {
+            let chunk = slugs[start..<min(start + 200, slugs.count)]
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            try db().query("SELECT slug, page_views FROM articles WHERE slug IN (\(placeholders))",
+                           values: chunk.map(SQLiteValue.text), checkingCancellation: true) { row in
+                if let slug = row.text(at: 0) { counts[slug] = row.integer(at: 1) }
+            }
+        }
+        func refreshed(_ article: NativeArticleSummary) -> NativeArticleSummary {
+            var result = article
+            result.pageViews = counts[article.slug] ?? article.pageViews
+            return result
+        }
         return NativeArticleRelations(
-            outgoing: outgoing,
-            incoming: incoming,
-            unlinkedMentions: unlinkedMentions
+            outgoing: outgoing.map(refreshed),
+            incoming: incoming.map(refreshed),
+            unlinkedMentions: unlinkedMentions.map {
+                NativeArticleMention(article: refreshed($0.article), count: $0.count, snippet: $0.snippet)
+            }
         )
     }
 

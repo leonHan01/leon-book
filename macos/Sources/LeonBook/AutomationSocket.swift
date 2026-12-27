@@ -180,8 +180,8 @@ enum NativeAutomationServers {
         guard servers[canonical.path] == nil, startingRoots.insert(canonical.path).inserted else { return }
         defer { startingRoots.remove(canonical.path) }
         let service = AutomationService(rootURL: canonical)
-        await service.setMutationHandler { workspace in
-            await NativeWorkspaceWindows.reloadAfterAutomation(in: workspace, dataRoot: canonical)
+        await service.setMutationHandler { workspace, change in
+            await NativeWorkspaceWindows.reloadAfterAutomation(in: workspace, dataRoot: canonical, change: change)
         }
         servers[canonical.path] = try AutomationSocketServer(root: canonical, service: service)
     }

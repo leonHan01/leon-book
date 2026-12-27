@@ -132,10 +132,19 @@ public enum LocalBackupManager {
             } catch let error as CocoaError where error.code == .fileWriteFileExists {}
         }
         guard FileManager.default.fileExists(atPath: marker.path) else { return nil }
-        let info = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard info.isRegularFile == true, info.isSymbolicLink != true,
-              let uuid = UUID(uuidString: try String(contentsOf: marker, encoding: .utf8)) else {
+        let info = try marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true else {
             throw NativeBackupError.fileSystem(ModuleLocalization.text("备份资料库标识损坏"))
+        }
+        let uuid: UUID
+        if info.fileSize == 36, let value = String(data: try Data(contentsOf: marker), encoding: .utf8),
+           let valid = UUID(uuidString: value) {
+            uuid = valid
+        } else {
+            // Browsing is read-only. A damaged identity cannot authorize pruning.
+            guard create else { return nil }
+            uuid = UUID()
+            try Data(uuid.uuidString.utf8).write(to: marker, options: .atomic)
         }
         return Data(SHA256.hash(data: Data((uuid.uuidString + canonical.path).utf8))).base64EncodedString()
     }

@@ -144,14 +144,18 @@ extension LocalBlogStore {
             // is being edited. Removing a module must not delete its local media.
             if normalizedURL.hasPrefix("/media/dashboard/") { continue }
             let referenceCount = try db().integer(
-                "SELECT COUNT(*) FROM media_references WHERE normalized_url = ? AND owner_type != 'upload'",
+                "SELECT COUNT(*) FROM media_references WHERE normalized_url = ? AND owner_type NOT IN ('upload', 'privateOrigin')",
                 values: [.text(normalizedURL)]
             ) ?? 0
             guard referenceCount == 0, let fileURL = mediaURL(for: normalizedURL) else {
                 continue
             }
             try? FileManager.default.removeItem(at: fileURL)
-            if !FileManager.default.fileExists(atPath: fileURL.path) { try clearPendingUpload(normalizedURL) }
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                try clearPendingUpload(normalizedURL)
+                try db().execute("DELETE FROM media_references WHERE owner_type = 'privateOrigin' AND owner_id = ?",
+                                 values: [.text(normalizedURL)])
+            }
         }
     }
 }

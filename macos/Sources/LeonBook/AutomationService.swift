@@ -1,8 +1,11 @@
-import CryptoKit
 import Foundation
 import LeonBookBackupModule
 import LeonBookModuleKit
 import LeonBookTodoModule
+
+enum AutomationChange: Hashable, Sendable {
+    case article(String), articleComments(String), moments, todos, questions, bookmarks, resources, workspace
+}
 
 /// No UI dependency: all automation writes pass through the same store as the app.
 public actor AutomationService {
@@ -11,7 +14,7 @@ public actor AutomationService {
     private var stores: [String: LocalBlogStore] = [:]
     private let defaults: UserDefaults
     private var handlingRequest = false
-    var didMutate: (@Sendable (URL) async -> Void)?
+    var didMutate: (@Sendable (URL, AutomationChange) async -> Void)?
 
     public init(rootURL: URL, defaults: UserDefaults = .standard) {
         self.rootURL = rootURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -19,7 +22,7 @@ public actor AutomationService {
         self.defaults = defaults
     }
 
-    func setMutationHandler(_ handler: @escaping @Sendable (URL) async -> Void) { didMutate = handler }
+    func setMutationHandler(_ handler: @escaping @Sendable (URL, AutomationChange) async -> Void) { didMutate = handler }
 
     public func close() async {
         for store in stores.values { await store.closeForRestore() }
@@ -85,7 +88,30 @@ public actor AutomationService {
                 ]))
             }
             let result = try await execute(request.method, p, store, user)
-            if operation.mutates { await didMutate?(workspace) }
+            if operation.mutates {
+                let method = request.method.hasPrefix("mobile.") ? try p.string("method") : request.method
+                let change: AutomationChange
+                switch method {
+                case "articles.create", "articles.update", "articles.publish", "articles.unpublish", "articles.restoreRevision":
+                    if case .object(let fields) = result, case .string(let slug) = fields["slug"] {
+                        change = .article(slug)
+                    } else { change = .workspace }
+                case "articleComments.create", "articleComments.delete":
+                    change = .articleComments(try p.required("slug"))
+                case "folders.create", "media.upload", "media.discardChatArchive":
+                    change = .resources
+                case "todos.create", "todos.update", "todos.complete", "todos.delete", "todos.restore":
+                    change = .todos
+                case "moments.create", "moments.update", "moments.favorite", "momentComments.create", "momentComments.delete":
+                    change = .moments
+                case "questions.create", "answers.create", "answers.update":
+                    change = .questions
+                case "bookmarks.save", "bookmarks.delete":
+                    change = .bookmarks
+                default: change = .workspace
+                }
+                await didMutate?(workspace, change)
+            }
             return .init(id: request.id, result: result)
         } catch {
             return .init(id: request.id, error: Self.failure(error))
@@ -139,8 +165,9 @@ public actor AutomationService {
 
     private func execute(_ method: String, _ p: AutomationParameters, _ store: LocalBlogStore, _ user: NativeUser) async throws -> AutomationValue {
         switch method {
-        case "articles.list":
-            return try page(await store.listArticles(includeDrafts: p.flag("includeDrafts", default: true)), p) { [$0.slug, $0.updatedAt] }
+        case "articles.list", "moments.list", "todos.list":
+            if method == "todos.list", p.values.isEmpty { return try .encoded(await store.listTodos()) }
+            return try await store.automationPage(method, p)
         case "articles.folders":
             return try .encoded(await store.listWorkspaceArticleFolders())
         case "articles.get":
@@ -170,8 +197,6 @@ public actor AutomationService {
         case "articleComments.list": return try .encoded(await store.listArticleComments(articleSlug: p.required("slug")))
         case "articleComments.create": return try .encoded(await store.createArticleComment(articleSlug: p.required("slug"), authorName: user.name, text: p.required("text"), selection: p.optional("selection"), parentID: p.optional("parentID")))
         case "articleComments.delete": try await store.deleteArticleComment(id: p.required("id"), articleSlug: p.required("slug"))
-        case "moments.list":
-            return try page(await store.listMoments(), p) { [$0.id, $0.updatedAt, String($0.isFavorite), String($0.commentCount)] }
         case "moments.get": return try .encoded(await store.getMoment(id: p.required("id")))
         case "moments.create": return try .encoded(await store.saveMoment(text: p.string("text"), textRuns: p.optional("textRuns") ?? [], images: p.optional("images") ?? [], isPrivate: p.flag("isPrivate")))
         case "moments.update", "moments.delete": return try await store.automationMutateMoment(method: method, parameters: p)
@@ -185,10 +210,6 @@ public actor AutomationService {
         case "answers.list": return try .encoded(await store.listQuestionAnswers(questionID: p.required("questionID")))
         case "answers.create": return try .encoded(await store.saveQuestionAnswer(questionID: p.required("questionID"), body: p.string("body"), images: p.optional("images") ?? []))
         case "answers.update": return try .encoded(await store.updateQuestionAnswer(id: p.required("id"), body: p.required("body"), images: p.required("images"), expectedUpdatedAt: p.required("expectedUpdatedAt")))
-        case "todos.list":
-            let todos = try await store.listTodos()
-            if p.values.isEmpty { return try .encoded(todos) }
-            return try page(todos, p) { [$0.id, String($0.revision)] }
         case "todos.get": return try .encoded(await store.getTodo(id: p.required("id")))
         case "todos.create", "todos.update": return try .encoded(await store.automationSaveTodo(p))
         case "todos.complete": return try .encoded(await store.setTodoCompleted(id: p.required("id"), completed: p.required("completed"), expectedRevision: p.required("expectedRevision")))
@@ -296,26 +317,6 @@ public actor AutomationService {
 
     private func resource(_ node: NativeWorkspaceResourceNode) -> AutomationValue {
         .object(["id": .string(node.id), "kind": .string(node.kind.rawValue), "name": .string(node.name), "relativePath": .string(node.relativePath), "absolutePath": .string(node.absolutePath), "articleSlug": node.articleSlug.map(AutomationValue.string) ?? .null, "children": .array(node.children.map(resource))])
-    }
-
-    private func page<T: Encodable>(_ items: [T], _ p: AutomationParameters, identity: (T) -> [String]) throws -> AutomationValue {
-        let offset = try p.integer("offset", default: 0), limit = try p.integer("limit", default: 100)
-        guard offset >= 0, (1...1000).contains(limit) else { throw AutomationFailure("invalid_params", "offset must be >= 0 and limit must be 1...1000") }
-        var result: [String: AutomationValue] = [:]
-        if let expected: String = try p.optional("snapshot") {
-            let data = try JSONEncoder().encode(items.map(identity))
-            let snapshot = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            guard expected.isEmpty || expected == snapshot else {
-                throw AutomationFailure("snapshot_changed", "The collection changed while reading pages.")
-            }
-            result["snapshot"] = .string(snapshot)
-        }
-        let slice = Array(items.dropFirst(offset).prefix(limit))
-        result["items"] = try .encoded(slice)
-        result["total"] = .number(Double(items.count))
-        result["offset"] = .number(Double(offset))
-        result["hasMore"] = .bool(offset < items.count && slice.count < items.count - offset)
-        return .object(result)
     }
 
     private func articleBodyPage(_ article: NativeArticle, offset: Int, expectedUpdatedAt: String?) throws -> AutomationValue {

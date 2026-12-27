@@ -49,13 +49,14 @@ struct NativePortableSidecarImportResult: Equatable {
     var importedCommentCount = 0
     var deletedCommentCount = 0
     var importedRevisionCount = 0
+    var deletedRevisionCount = 0
     var importedBookmarkCount = 0
     var deletedBookmarkCount = 0
     var foundSidecar = false
 
     var didChange: Bool {
         importedCommentCount + deletedCommentCount + importedRevisionCount
-            + importedBookmarkCount + deletedBookmarkCount > 0
+            + importedBookmarkCount + deletedBookmarkCount + deletedRevisionCount > 0
     }
 }
 
@@ -126,6 +127,7 @@ struct NativePortableSidecarRepository {
         comments: [NativeArticleComment],
         commentTombstones: [NativePortableSidecarTombstone],
         revisions: [NativePortableRevisionRecord],
+        revisionTombstones: [NativePortableSidecarTombstone] = [],
         bookmarks: [NativeBookmark],
         bookmarkTombstones: [NativePortableSidecarTombstone],
         updatedAt: String
@@ -159,10 +161,19 @@ struct NativePortableSidecarRepository {
             }
             historyByID[revision.id] = revision
         }
-        let mergedHistory = NativePortableCollection(
-            records: Array(historyByID.values).sorted(by: revisionSort).prefix(5_000).map { $0 },
-            tombstones: []
-        )
+        var deletions = [String: NativePortableSidecarTombstone]()
+        for deletion in existingHistory.tombstones + revisionTombstones {
+            if let prior = deletions[deletion.id], prior.deletedAt >= deletion.deletedAt { continue }
+            deletions[deletion.id] = deletion
+        }
+        for (id, deletion) in deletions {
+            if let revision = historyByID[id], revision.updatedAt <= deletion.deletedAt {
+                historyByID.removeValue(forKey: id)
+            }
+        }
+        let mergedHistory = try boundedHistory(records: historyByID.values.sorted(by: revisionSort),
+                                               tombstones: deletions.values.sorted { $0.id < $1.id },
+                                               updatedAt: updatedAt)
 
         try write(mergedComments, named: "comments.json", updatedAt: updatedAt)
         try write(mergedHistory, named: "history.json", updatedAt: updatedAt)
@@ -204,6 +215,25 @@ struct NativePortableSidecarRepository {
             records: records.values.sorted { $0.id < $1.id },
             tombstones: tombstones.values.sorted { $0.id < $1.id }
         )
+    }
+
+    // Match the compact encoder used by write(). Count each encoded record
+    // plus its comma, without constructing an oversized history envelope.
+    func boundedHistory(records: [NativePortableRevisionRecord], tombstones: [NativePortableSidecarTombstone],
+                        updatedAt: String, limit: Int = maximumFileSize) throws -> NativePortableCollection<NativePortableRevisionRecord> {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var history = NativePortableCollection<NativePortableRevisionRecord>(tombstones: tombstones)
+        let empty = Envelope(formatVersion: Self.currentFormatVersion, updatedAt: updatedAt, value: history)
+        var remaining = limit - (try encoder.encode(empty).count)
+        for record in records.prefix(5_000) {
+            let size = try encoder.encode(record).count + (history.records.isEmpty ? 0 : 1)
+            if size > limit { continue }
+            guard size <= remaining else { break }
+            history.records.append(record)
+            remaining -= size
+        }
+        return history
     }
 
     private func revisionSort(
@@ -259,11 +289,12 @@ struct NativePortableSidecarRepository {
         )
         do {
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            try encoder.encode(envelope).write(
-                to: directoryURL.appendingPathComponent(filename),
-                options: .atomic
-            )
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(envelope)
+            guard data.count <= Self.maximumFileSize else {
+                throw NativeStoreError.fileSystem(NativeLocalization.text(".leonbook/\(filename) 不是可读取的普通文件或体积过大"))
+            }
+            try data.write(to: directoryURL.appendingPathComponent(filename), options: .atomic)
         } catch {
             throw NativeStoreError.fileSystem(
                 NativeLocalization.text("无法写入 .leonbook/\(filename)：\(error.localizedDescription)")

@@ -61,10 +61,12 @@ enum MarkdownArticleSource {
         "\(NativeArticleDirectoryPolicy.defaultFolderPath)/\(slug).\(RichArticleDocument.isHTML(body) ? "html" : "md")"
     }
 
-    static func scan(in articlesURL: URL) throws -> [MarkdownArticleSourceRecord] {
+    typealias SkipFile = (String, URLResourceValues) -> Bool
+
+    static func scan(in articlesURL: URL, skipping: SkipFile? = nil) throws -> [MarkdownArticleSourceRecord] {
         let root = articlesURL.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return try scanExistingDirectory(root, articlesRoot: root)
+        return try scanExistingDirectory(root, articlesRoot: root, skipping: skipping)
     }
 
     static func scan(
@@ -111,12 +113,13 @@ enum MarkdownArticleSource {
     private static func scanExistingDirectory(
         _ directory: URL,
         articlesRoot root: URL,
+        skipping: SkipFile? = nil,
         fileManager: FileManager = .default
     ) throws -> [MarkdownArticleSourceRecord] {
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isSymbolicLinkKey,
-            .contentModificationDateKey,
+            .contentModificationDateKey, .attributeModificationDateKey, .fileSizeKey,
         ]
         guard let enumerator = fileManager.enumerator(
             at: directory,
@@ -136,6 +139,7 @@ enum MarkdownArticleSource {
             let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
             guard isInside(resolved, root: root) else { continue }
             let relativePath = String(resolved.path.dropFirst(root.path.count + 1))
+            if let values, skipping?(relativePath, values) == true { continue }
             records.append(try read(at: resolved, relativePath: relativePath))
         }
         return records.sorted {

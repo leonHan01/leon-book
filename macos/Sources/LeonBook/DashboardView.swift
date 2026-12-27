@@ -7,6 +7,7 @@ struct DashboardView: View {
     @ObservedObject private var editing: NativeDashboardEditingState
     @StateObject private var dragPreviews: NativeDashboardDragPreviewRegistry
     @State private var showsModulePicker = false
+    @State private var showsStatistics = false
     @State private var selectedModule: NativeDashboardModule?
     @State private var activeDrag: NativeDashboardModuleDrag?
     @State private var dropTargetID: UUID?
@@ -61,6 +62,9 @@ struct DashboardView: View {
             }
         }
         .background(appPalette.canvas)
+        .sheet(isPresented: $showsStatistics) {
+            UsageStatisticsView(model: model)
+        }
         .sheet(isPresented: $showsModulePicker) {
             DashboardModulePicker { kind in
                 showsModulePicker = false
@@ -107,6 +111,10 @@ struct DashboardView: View {
                     }
                     .nativePrimaryButton().disabled(!model.canEditDashboard)
                 } else {
+                    Button { showsStatistics = true } label: {
+                        Label("使用统计", nativeIcon: "chart.bar")
+                    }
+                    .disabled(!model.storageReady || model.isSwitchingWorkspace)
                     Button {
                         editing.draft = model.dashboard
                     } label: { Label("编辑首页", nativeIcon: "slider.horizontal.3") }

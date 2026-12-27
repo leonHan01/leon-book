@@ -25,6 +25,10 @@ struct SQLiteRow {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    func byteCount(at index: Int32) -> Int {
+        Int(sqlite3_column_bytes(statement, index))
+    }
+
     func integer(at index: Int32) -> Int? {
         guard sqlite3_column_type(statement, index) != SQLITE_NULL else { return nil }
         return Int(sqlite3_column_int64(statement, index))
@@ -280,8 +284,10 @@ final class ExclusiveDirectoryLock {
 
     init(directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent(".leon-book.lock")
-        let lockPath = url.standardizedFileURL.path
+        // Resolve the existing directory before appending the lock filename.
+        // Standardizing a missing file can yield a different path after creation.
+        let url = directory.resolvingSymlinksInPath().standardizedFileURL.appendingPathComponent(".leon-book.lock")
+        let lockPath = url.path
 
         Self.registryLock.lock()
         if var registered = Self.processLeases[lockPath] {

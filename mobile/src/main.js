@@ -12,11 +12,11 @@ import { articleFolderPath, buildArticleDirectory, parentFolderPath } from './ar
 import { searchArticles, searchText } from './article-search.js';
 import { browsingViewKey, loadBrowsingState, privateBrowsingState, saveBrowsingState, setBrowsingPosition } from './browsing-state.js';
 import { emptyState, hasConflict, isPrivateRecord, keyOf, pairDevice, parsePairing, readRecord, request, resolveEdit, SyncEngine, upgradeSyncState } from './sync.js';
-import { canChangeTodoCompletion, completeTodo, editableFields, mergeEditorFields, retryRejectedEdit, saveEditor, uuid, validateUploadSelection } from './editor.js';
+import { canChangeTodoCompletion, completeTodo, copyFields, editableFields, mergeEditorFields, retryRejectedEdit, saveEditor, uuid, validateUploadSelection } from './editor.js';
 import { imagePreviews, loadPhoto } from './attachment-images.js';
 import { rememberReadingPosition } from './reading-position.js';
 import { showPhotoGallery } from './photo-gallery.js';
-import { autosaveArticleDraft } from './article-draft.js';
+import { autosaveArticleDraft, selectArticleDraft } from './article-draft.js';
 import { createArticleRichEditor } from './article-rich-editor.js';
 
 const root = document.querySelector('#app');
@@ -373,13 +373,9 @@ function openArticleDrafts() {
 
 function editArticle(original, { conflict, selectedDraft, onBack, retryOperation } = {}) {
   if (!canShowContent(original) || (selectedDraft && !canShowDraft(selectedDraft))) return;
-  let id = selectedDraft?.id ?? (retryOperation ? 'retry:' + retryOperation.id : draftID(original, conflict));
-  let restored = selectedDraft ?? articleDrafts.get(id);
-  if (restored && !canShowDraft(restored)) {
-    if (id !== 'new') return;
-    id = 'new:' + uuid();
-    restored = null;
-  }
+  const primary = retryOperation ? 'retry:' + retryOperation.id : draftID(original, conflict);
+  const { id, restored } = selectedDraft ? { id: selectedDraft.id, restored: selectedDraft }
+    : selectArticleDraft(primary, articleDrafts, canShowDraft, uuid);
   // A draft can outlive a restore, even when updatedAt did not change.
   // Keep its old generation through subsequent autosaves and offer a copy.
   const generation = state.syncGeneration ?? 'initial';
@@ -665,8 +661,7 @@ function conflictDialog(op, local) {
             if ((uncertain || isRestored) && !confirm('请先在 Mac 核对上次保存结果。继续会新建一条内容，可能产生副本。')) return;
             const latest = await fetchRemote(op);
             const base = resolveEdit(state, op, latest);
-            const fields = editableFields(op.kind, local);
-            if (op.kind !== 'moments') fields.title += '（手机副本）';
+            const fields = copyFields(op.kind, local, latest);
             await finish(saveEditor(base, op.kind, null, fields, op.files), '手机副本已保存到本机，等待同步。');
           }), { class: 'primary', disabled: !copyable }));
         }
@@ -734,7 +729,8 @@ function detail(kind, item) {
     }
     if (readOnly) return;
     let hint = '';
-    if (op?.attempted) hint = '这条编辑等待 Mac 确认。';
+    if (item.needsRefresh) hint = '当前显示缓存内容，请完成同步后再编辑。';
+    else if (op?.attempted) hint = '这条编辑等待 Mac 确认。';
     else if (kind === 'todos' && op && !canChangeTodoCompletion(op)) {
       hint = '同步这条修改后可切换完成状态。';
     } else if (op?.method === 'todos.complete') {
@@ -742,7 +738,7 @@ function detail(kind, item) {
     }
     const error = el('p', { class: 'error', role: 'alert' });
     const actions = el('div', { class: 'sheet-actions' },
-      button('编辑', () => edit(kind, item, { onBack: () => detail(kind, item) }), { class: 'primary', disabled: op?.attempted || op?.method === 'todos.complete' }));
+      button('编辑', () => edit(kind, item, { onBack: () => detail(kind, item) }), { class: 'primary', disabled: item.needsRefresh || op?.attempted || op?.method === 'todos.complete' }));
     const toggleTitle = op?.method === 'todos.complete' && canChangeTodoCompletion(op)
       ? '撤销状态修改' : item.completedAt ? '重新打开' : '标为完成';
     if (kind === 'todos') actions.append(button(toggleTitle, async () => {
@@ -761,7 +757,7 @@ function detail(kind, item) {
         dialog.dataset.saving = 'false';
         actions.inert = false;
       }
-    }, { disabled: !canChangeTodoCompletion(op) }));
+    }, { disabled: item.needsRefresh || !canChangeTodoCompletion(op) }));
     content.prepend(actions, error, hint ? el('p', { class: 'muted' }, hint) : '');
   });
 }

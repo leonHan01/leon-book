@@ -54,16 +54,9 @@ enum NativeWorkspaceWindows {
         }
     }
 
-    static func reloadAfterAutomation(in workspace: URL, dataRoot: URL) {
+    static func reloadAfterAutomation(in workspace: URL, dataRoot: URL, change: AutomationChange) {
         for model in matching(dataRoot) where model.store.rootURL.standardizedFileURL.resolvingSymlinksInPath() == workspace.standardizedFileURL.resolvingSymlinksInPath() && model.storageReady && !model.isRestoringBackup {
-            Task { [weak model] in
-                guard let model else { return }
-                do {
-                    // reload() preserves dirty editor buffers and refreshes saved views.
-                    try await model.reload()
-                    model.scheduleBackup()
-                } catch { model.errorMessage = error.localizedDescription }
-            }
+            model.enqueueAutomationChange(change)
         }
     }
 
@@ -115,6 +108,74 @@ enum NativeWorkspaceWindows {
 }
 
 extension NativeAppModel {
+    func enqueueAutomationChange(_ change: AutomationChange) {
+        pendingAutomationChanges.insert(change)
+        guard automationRefreshTask == nil else { return }
+        let activeStore = store
+        automationRefreshTask = Task { [weak self] in
+            // Coalesce bursts, including new notifications arriving during a refresh.
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                guard let self, self.store === activeStore else { return }
+                let changes = self.pendingAutomationChanges
+                self.pendingAutomationChanges.removeAll()
+                do { try await self.refreshAutomationChanges(changes) }
+                catch is CancellationError { }
+                catch { self.errorMessage = error.localizedDescription }
+                guard !Task.isCancelled, self.store === activeStore else { return }
+                self.scheduleBackup()
+                if self.pendingAutomationChanges.isEmpty {
+                    self.automationRefreshTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func refreshAutomationChanges(_ changes: Set<AutomationChange>) async throws {
+        if changes.contains(.workspace) {
+            // Broad operations (moves, trash, imports) already reconciled their sources.
+            _ = try await reconcileContentPrivacy()
+            try Task.checkCancellation()
+            try await reloadIndexedState()
+            return
+        }
+        if changes.contains(.todos) { try await reloadTodos() }
+        try Task.checkCancellation()
+        if changes.contains(.bookmarks) {
+            let items = try await store.listBookmarks()
+            try Task.checkCancellation()
+            bookmarks = items
+        }
+        let slugs = changes.compactMap { change -> String? in
+            if case .article(let slug) = change { return slug }
+            return nil
+        }
+        if let slug = selectedSlug, changes.contains(.articleComments(slug)), !slugs.contains(slug) {
+            loadArticleAncillaryState(slug: slug, navigationGeneration: articleNavigationGeneration,
+                                      workspaceGeneration: workspaceGeneration)
+        }
+        if changes.contains(.resources), slugs.isEmpty, needsWorkspaceResourceRefresh {
+            try await reloadWorkspaceResources()
+        }
+        try Task.checkCancellation()
+        if !slugs.isEmpty {
+            try await reloadAfterMarkdownSourceChanges(NativeMarkdownSyncResult(
+                updatedCount: slugs.count, affectedArticleSlugs: slugs
+            ))
+        } else if changes.contains(.moments) || changes.contains(.questions) {
+            if try await reconcileContentPrivacy() { schedulePrivacyReload() }
+        } else if !changes.contains(.resources) {
+            return
+        }
+        try Task.checkCancellation()
+        if changes.contains(.moments) { try await reloadMomentFeed(refreshesFacets: true) }
+        try Task.checkCancellation()
+        if changes.contains(.questions) { try await reloadQuestionList() }
+        try Task.checkCancellation()
+        try await refreshActivity()
+    }
+
     func pauseForWorkspaceRestore() {
         isRestoringBackup = true
         isBackingUp = true

@@ -22,9 +22,18 @@ public actor LocalBlogStore {
     private var directoryLock: ExclusiveDirectoryLock?
     var markdownWorkspaceSource: NativeMarkdownWorkspaceSource
     var markdownWorkspaceSourceStamp: (exists: Bool, size: UInt64, modifiedAt: TimeInterval)?
+    private struct ActivityCache {
+        let calendar: Calendar
+        let firstDay: Date
+        let version: String
+        var lastID = 0
+        var days: [Date: NativeActivityDay] = [:]
+        var sorted: [NativeActivityDay] = []
+    }
+    private var activityCache: ActivityCache?
+    var automationCursors: [String: PageCursor] = [:]
     var cachedArticleRelationIndex: (
-        dataVersion: Int,
-        totalChanges: Int,
+        version: String,
         showsPrivate: Bool,
         summariesBySlug: [String: NativeArticleSummary],
         resolver: NativeArticleLinkIdentityIndex
@@ -81,7 +90,10 @@ public actor LocalBlogStore {
         if activityExportDirty { try writeActivityEvents() }
         try exportJsonBackupIfNeeded()
         try flushArticlePageViewExports()
-        try exportPortableSidecarIfEnabled()
+        // The SQLite database is authoritative. Preserve an unreadable legacy
+        // sidecar as-is in the snapshot and report its error independently.
+        do { try exportPortableSidecarIfEnabled() }
+        catch { portableSidecarLastError = error.localizedDescription }
         try db().execute("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
@@ -113,6 +125,9 @@ public actor LocalBlogStore {
     public func closeForRestore() {
         database?.close()
         database = nil
+        activityCache = nil
+        automationCursors.removeAll()
+        cachedArticleRelationIndex = nil
         directoryLock = nil
         isPrepared = false
         jsonBackupVerified = false
@@ -359,24 +374,32 @@ public actor LocalBlogStore {
         try prepare()
         let calendar = Calendar.current
         let firstDay = calendar.startOfDay(for: since)
-        // Subtract one day for the indexed SQL lower bound to accommodate timezone offsets.
-        let sqlLowerBound = NativeTimestamp.string(from: firstDay.addingTimeInterval(-24 * 60 * 60))
-        var counts: [String: Int] = [:]
-
-        try db().query(
-            "SELECT created_at FROM activity_events WHERE created_at >= ?",
-            values: [.text(sqlLowerBound)]
-        ) { row in
-            guard let createdAt = row.text(at: 0),
-                  let date = activityDate(from: createdAt),
-                  date >= firstDay else { return }
-            let key = activityDateKey(for: date, calendar: calendar)
-            counts[key, default: 0] += 1
+        let version = try collectionVersion("activity_events")
+        var cache = activityCache ?? ActivityCache(calendar: calendar, firstDay: firstDay, version: version)
+        if cache.calendar != calendar || cache.firstDay != firstDay || cache.version != version {
+            cache = ActivityCache(calendar: calendar, firstDay: firstDay, version: version)
         }
-
-        return counts
-            .map { NativeActivityDay(date: $0.key, count: $0.value) }
-            .sorted { $0.date < $1.date }
+        let previousID = cache.lastID
+        // No cached mutation is published if the query fails or a transaction rolls back.
+        let lowerBound = NativeTimestamp.string(from: firstDay.addingTimeInterval(-86_400))
+        let predicate = previousID == 0 ? "created_at >= ?" : "id > ?"
+        try db().query(
+            "SELECT id, created_at, type FROM activity_events WHERE " + predicate,
+            values: [previousID == 0 ? .text(lowerBound) : .integer(previousID)]
+        ) { row in
+            cache.lastID = max(cache.lastID, row.integer(at: 0) ?? 0)
+            guard let createdAt = row.text(at: 1),
+                  let date = activityDate(from: createdAt), date >= firstDay else { return }
+            let day = calendar.startOfDay(for: date)
+            let kind = ActivityKind(rawValue: row.text(at: 2) ?? "") ?? .other
+            cache.days[day, default: NativeActivityDay(date: NativeActivityDay.key(for: day, calendar: calendar))]
+                .record(kind, hour: calendar.component(.hour, from: date))
+        }
+        if previousID != cache.lastID {
+            cache.sorted = cache.days.values.sorted { $0.date < $1.date }
+        }
+        activityCache = cache
+        return cache.sorted
     }
 
     public func getArticle(slug: String) throws -> NativeArticle {
@@ -2278,14 +2301,9 @@ public actor LocalBlogStore {
         NativeTimestamp.date(from: timestamp)
     }
 
-    private func activityDateKey(for date: Date, calendar: Calendar) -> String {
-        let components = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
-    }
-
     func nextTimestamp(after previous: String?) -> String {
         let now = Date()
-        if let previous, let date = NativeTimestamp.date(from: previous), date >= now {
+        if let previous, let date = NativeTimestamp.date(from: previous), date.addingTimeInterval(0.001) > now {
             return timestamp(from: date.addingTimeInterval(0.001))
         }
         return timestamp(from: now)

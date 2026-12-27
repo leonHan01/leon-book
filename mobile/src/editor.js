@@ -1,6 +1,6 @@
 import { attachmentLimit, supportsMomentUpload, uploadBatchLimit, uploadFileCount } from '../shared/attachments.js';
 import { articleSourcePath, defaultArticleFolder, validArticleDestination } from '../shared/article-placement.js';
-import { hasConflict, keyOf, lookup, queueEdit, resolveEdit, revision, versions } from './sync.js';
+import { hasConflict, isPrivateRecord, keyOf, lookup, queueEdit, resolveEdit, revision, versions } from './sync.js';
 
 const now = () => new Date().toISOString();
 
@@ -29,11 +29,14 @@ export function validateUploadSelection(kind, original, files) {
 // Only a definite rejection can receive a new operation ID. Preserve its base
 // revision so a concurrent Mac edit is still checked on the next sync.
 export function retryRejectedEdit(state, operation) {
-  const next = structuredClone(state);
+  const next = { ...state, outbox: state.outbox.map(op =>
+    op.id === operation.id ? { ...op, params: { ...op.params } } : op) };
   const retry = next.outbox.find(op => op.id === operation.id);
   if (!retry?.error || hasConflict(retry) || retry.error.code === 'write_unknown') {
     throw new Error('请重新打开这条修改，核对同步状态。');
   }
+  next[retry.kind] = state[retry.kind].map(item =>
+    keyOf(retry.kind, item) === retry.key ? { ...item } : item);
   const record = next[retry.kind].find(item => keyOf(retry.kind, item) === retry.key);
   if (!record) throw new Error('手机上已没有这条记录。');
   retry.id = uuid();
@@ -48,16 +51,28 @@ export function retryRejectedEdit(state, operation) {
   return { state: next, record };
 }
 
+export function copyFields(kind, local, latest) {
+  const fields = editableFields(kind, local);
+  if (kind !== 'todos') fields.isPrivate = isPrivateRecord(local) || isPrivateRecord(latest);
+  if (kind !== 'moments') fields.title += '（手机副本）';
+  return fields;
+}
+
+function requireFreshRecord(state, kind, original) {
+  if (!original) return;
+  const key = keyOf(kind, original);
+  if (original.needsRefresh || state[kind].some(item => keyOf(kind, item) === key && item.needsRefresh)) {
+    throw new Error('内容尚未刷新，请先完成同步再编辑。');
+  }
+}
+
 export function saveEditor(state, kind, original, fields, files, { articleDestination, retryOperation } = {}) {
   if (retryOperation) {
     const retry = retryRejectedEdit(state, retryOperation);
     state = retry.state;
     original = retry.record;
   }
-  if (kind === 'articles' && original && (original.needsRefresh ||
-      state.articles.some(article => article.slug === original.slug && article.needsRefresh))) {
-    throw new Error('文章尚未刷新，请先完成同步再编辑。');
-  }
+  requireFreshRecord(state, kind, original);
   const creating = !original;
   const operationID = uuid();
   const key = creating ? (kind === 'articles' ? `mobile-${operationID}` : `local-${operationID}`) : keyOf(kind, original);
@@ -140,6 +155,7 @@ export function canChangeTodoCompletion(operation) {
 }
 
 export function completeTodo(state, todo, completedAt) {
+  requireFreshRecord(state, 'todos', todo);
   const pending = state.outbox.find(op => op.kind === 'todos' && op.key === todo.id);
   if (pending?.method === 'todos.complete') {
     if (!canChangeTodoCompletion(pending)) throw new Error('请先同步这条状态修改。');

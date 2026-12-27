@@ -50,6 +50,7 @@ If `LEON_BOOK_WORKDIR` is not set, the app uses your previously selected directo
 | Area | What you can do |
 | --- | --- |
 | Custom homepage | Combine text, images, audio, video, articles, tasks, statistics, recent edits, and 365-day activity heatmaps. Drag modules to reorder or resize them, then save your layout. |
+| Usage statistics | Open Usage Statistics at the top of the homepage to explore 7, 30, 90, or 365 days of activity by type, weekday, and hour. Article Overview shows lifetime views, top categories, and word counts for visible articles. |
 | Writing | Edit HTML rich text with headings, lists, tables, code blocks, callouts, and attachments. Use `/` commands, save drafts, compare versions, and restore recovery snapshots. |
 | Article library | Organize articles in directories up to five levels deep. Switch between list, table, card, board, and calendar views; organize with categories, tags, and typed properties. |
 | Search and links | Search articles and posts with SQLite FTS5. Navigate outlines, backlinks, outgoing links, and knowledge graphs; bookmark articles, headings, and searches. |

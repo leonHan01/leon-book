@@ -95,15 +95,14 @@ extension LocalBlogStore {
                 markJSONBackupNeedsRebuild()
             }
         case .moment:
-            guard let restoring = try moment(withID: safeKey, includingDeleted: true),
-                  permitsContent(isPrivate: restoring.isPrivate) else {
-                throw NativeStoreError.notFound
-            }
             try db().transaction {
+                guard let restoring = try moment(withID: safeKey, includingDeleted: true),
+                      permitsContent(isPrivate: restoring.isPrivate) else { throw NativeStoreError.notFound }
                 try db().execute(
-                    "UPDATE moments SET deleted_at = NULL, delete_expires_at = NULL WHERE id = ? AND deleted_at IS NOT NULL",
-                    values: [.text(safeKey)]
+                    "UPDATE moments SET deleted_at = NULL, delete_expires_at = NULL, updated_at = ? WHERE id = ? AND deleted_at = ?",
+                    values: [.text(nextTimestamp(after: item.deletedAt)), .text(safeKey), .text(item.deletedAt)]
                 )
+                guard try db().integer("SELECT changes()") == 1 else { throw NativeStoreError.conflict }
                 try replaceShortSearchDocument(
                     type: "moment",
                     id: restoring.id,
@@ -140,12 +139,16 @@ extension LocalBlogStore {
             try rebuildIndex()
             try writeTrashBackup()
         case .moment:
-            guard let moment = try moment(withID: safeKey, includingDeleted: true),
-                  try db().text("SELECT deleted_at FROM moments WHERE id = ? AND \(contentVisibility())", values: [.text(safeKey)]) != nil else {
-                throw NativeStoreError.notFound
+            var images: [NativeMedia] = []
+            try db().transaction {
+                guard let moment = try moment(withID: safeKey, includingDeleted: true),
+                      permitsContent(isPrivate: moment.isPrivate) else { throw NativeStoreError.notFound }
+                try db().execute("DELETE FROM moments WHERE id = ? AND deleted_at = ?",
+                                 values: [.text(safeKey), .text(item.deletedAt)])
+                guard try db().integer("SELECT changes()") == 1 else { throw NativeStoreError.conflict }
+                images = moment.images
             }
-            try db().execute("DELETE FROM moments WHERE id = ? AND deleted_at IS NOT NULL", values: [.text(safeKey)])
-            try removeUnreferencedMomentImages(moment.images, includingDeleted: true)
+            try removeUnreferencedMomentImages(images, includingDeleted: true)
             removeMomentSidecar(id: safeKey)
             try writeTrashBackup()
         }

@@ -2061,6 +2061,58 @@ final class AppInteractionTests {
         XCTAssertEqual(model.questionAnswers.map(\.body), ["Original with another thought"])
     }
 
+    func testMomentPublicationDuringConcealmentAndStaleEdit() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        model.backupDirectoryPath = ""
+        let unblock = await holdStore(model.store)
+        model.momentDraft.text = "Submitted"
+        model.momentDraft.isPrivate = true
+        model.publishMoment()
+        model.concealPrivateContent()
+        XCTAssertFalse(model.concealedMomentDrafts.isEmpty)
+        await unblock()
+        for _ in 0..<200 where model.isPublishingMoment { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.concealedMomentDrafts.isEmpty)
+        XCTAssertTrue(model.momentDraft.isEmpty)
+        let post = try await model.store.saveMoment(text: "Base", textRuns: [], images: [])
+        model.beginEditingMoment(post)
+        model.momentDraft.text = "My edit"
+        _ = try await model.store.updateMoment(id: post.id, text: "Other edit", textRuns: [], images: [])
+        model.publishMoment()
+        for _ in 0..<200 where model.isPublishingMoment { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(try await model.store.getMoment(id: post.id).text, "Other edit")
+        XCTAssertEqual(model.momentDraft.text, "My edit")
+        XCTAssertNotNil(model.errorMessage)
+    }
+
+    func testArticlePropertiesDuringSave() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = makeModel(root: root)
+        model.storageReady = true
+        model.isLoading = false
+        model.backupDirectoryPath = ""
+        model.section = .editor
+        model.editor.title = "Note"
+        model.editor.body = "First"
+        model.editor.properties["topic"] = .text("first")
+        let (save, unblock) = await beginBlockedRequest(model) { await model.saveEditor(as: .draft) }
+        model.editor.properties["topic"] = .text("second")
+        await unblock()
+        try await save.value
+        XCTAssertEqual(model.editorOriginalArticle?.properties["topic"], .text("first"))
+        XCTAssertEqual(model.editor.properties["topic"], .text("second"))
+        XCTAssertEqual(model.section, .editor)
+        XCTAssertTrue(model.hasUnsavedEditorChanges)
+        XCTAssertNotNil(model.editorAutosaveTask)
+        model.editorAutosaveTask?.cancel()
+        model.articlePostSaveTask?.cancel()
+        model.articleAncillaryLoadTask?.cancel()
+        model.compatibilityExportTask?.cancel()
+    }
+
     func testMomentPublishKeepsNewTypingAndReopensTheSameEditor() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4103,7 +4155,9 @@ final class LocalBlogStoreTests {
         XCTAssertEqual(try await store.listMomentComments(momentID: moment.id), [parent, reply])
         XCTAssertEqual(try await store.listMomentPage().moments.first?.commentCount, 2)
         try await store.deleteMoment(id: moment.id)
-        try await store.permanentlyDeleteTrash(item)
+        guard let latest = try await store.listTrash().first else { return XCTFail("missing second deletion") }
+        XCTAssertFalse(item.deletedAt == latest.deletedAt)
+        try await store.permanentlyDeleteTrash(latest)
         let database = try SQLiteDatabase(url: root.appendingPathComponent("leon-book.sqlite"))
         defer { database.close() }
         XCTAssertEqual(try database.integer("SELECT COUNT(*) FROM moment_comments"), 0)
@@ -5760,8 +5814,16 @@ private extension LocalBlogStore {
         try migrateSearchAccelerationIndexesIfNeeded()
     }
 
+    func checkRevisionMediaMigration() throws {
+        XCTAssertEqual(try db().integer("SELECT COUNT(*) FROM media_references WHERE owner_id = 'orphan'"), 0)
+        XCTAssertEqual(try db().integer("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'media_references_revisions_delete'"), 1)
+    }
+
     func simulatePreRevisionMediaIndex() throws {
+        try db().execute("DROP TRIGGER IF EXISTS media_references_revisions_delete")
+        try db().execute("PRAGMA user_version = 2")
         try db().execute("DELETE FROM media_references WHERE owner_type IN ('revision', 'privateRevision', 'upload')")
+        try db().execute("INSERT INTO media_references VALUES ('revision', 'orphan', '/media/orphan.png')")
         try db().execute("UPDATE metadata SET value = 'done' WHERE key = 'media_references_v1'")
     }
 
@@ -5772,6 +5834,77 @@ private extension LocalBlogStore {
 }
 
 final class ReviewRegressionTests {
+    func testDiscardedSidecarHistoryAndSizeBudget() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        _ = try await store.setPortableSidecarEnabled(true)
+        let archive = NativePortableSidecarRepository(markdownRootURL: try await store.markdownSourceDirectoryURL())
+        let saved = try await store.saveArticleAutosave(draftKey: "discard", articleSlug: nil,
+            snapshot: revisionSnapshot(body: String(repeating: "x", count: 2_000)))
+        try await store.exportPortableSidecarIfEnabled()
+        let old = try archive.readDatabaseState().revisions
+        XCTAssertEqual(old?.records.count, 1)
+        let record = NativePortableRevisionRecord(revision: saved)
+        let trimmed = try archive.boundedHistory(records: [record, record], tombstones: [], updatedAt: saved.updatedAt, limit: 3_500)
+        XCTAssertEqual(trimmed.records.count, 1)
+        try await store.discardArticleAutosaves(draftKey: "discard")
+        _ = try await store.synchronizePortableSidecar()
+        XCTAssertNil(try await store.latestUnsavedArticleAutosave())
+        let history = try archive.readDatabaseState().revisions
+        XCTAssertEqual(history?.records.count, 0)
+        XCTAssertEqual(history?.tombstones.first?.id, saved.syncID)
+        let historyFile = archive.directoryURL.appendingPathComponent("history.json")
+        let invalid = Data("unreadable history".utf8)
+        try invalid.write(to: historyFile)
+        try await store.prepareForBackup()
+        XCTAssertNotNil(try await store.portableSidecarStatus().lastError)
+        XCTAssertEqual(try Data(contentsOf: historyFile), invalid)
+    }
+
+    func testStaleMomentTrashItem() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        let post = try await store.saveMoment(text: "First", textRuns: [], images: [])
+        try await store.deleteMoment(id: post.id)
+        guard let old = try await store.listTrash().first else { return XCTFail("missing original") }
+        try await store.restoreTrash(old)
+        _ = try await store.updateMoment(id: post.id, text: "Second", textRuns: [], images: [])
+        try await store.deleteMoment(id: post.id)
+        guard let current = try await store.listTrash().first else { return XCTFail("missing replacement") }
+        do {
+            try await store.restoreTrash(old)
+            XCTFail("an old restore action must be rejected")
+        } catch NativeStoreError.conflict {}
+        do {
+            try await store.permanentlyDeleteTrash(old)
+            XCTFail("an old purge action must be rejected")
+        } catch NativeStoreError.conflict {}
+        XCTAssertEqual(try await store.listTrash(), [current])
+        try await store.restoreTrash(current)
+        XCTAssertEqual(try await store.getMoment(id: post.id).text, "Second")
+    }
+
+    func testHiddenArticleBlocksFolderTrash() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let privacy = NativeContentPrivacy()
+        privacy.setEnabled(true)
+        let store = LocalBlogStore(rootURL: root, contentPrivacy: privacy)
+        let saved = try await store.saveArticle(.init(banner: nil, body: "private", category: "Notes", excerpt: "",
+            media: [], slug: "hidden", status: .draft, tags: [], title: "Hidden", expectedUpdatedAt: nil,
+            sourceRelativePath: "folder/sub/hidden.md", isPrivate: true))
+        privacy.setEnabled(false)
+        do {
+            // Missing second path prevents actual Trash calls even on regression.
+            _ = try await store.trashWorkspaceSourceItems(relativePaths: ["folder", "z-missing"])
+            XCTFail("hidden article must protect its ancestor folder")
+        } catch NativeStoreError.fileSystem {}
+        let file = try await store.markdownSourceDirectoryURL().appendingPathComponent(saved.sourceRelativePath)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testRestoreConflictAndPurgePreserveReplacement() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -5822,6 +5955,15 @@ final class ReviewRegressionTests {
         try LocalBackupManager.restoreSnapshot(at: first.url, to: b, minimumFreeSpaceBytes: 0)
         let third = try LocalBackupManager.createManagedSnapshot(source: b, destination: backups, policy: policy)
         XCTAssertEqual(third.snapshot.libraryID, second.snapshot.libraryID)
+        let marker = a.appendingPathComponent(".leonbook-backup-id")
+        try Data().write(to: marker)
+        let damaged = try LocalBackupManager.overview(source: a, destination: backups)
+        XCTAssertTrue(damaged.snapshots.isEmpty)
+        XCTAssertTrue(damaged.manualSnapshots.contains { $0.id == first.id })
+        XCTAssertTrue(try Data(contentsOf: marker).isEmpty)
+        let repaired = try LocalBackupManager.createManagedSnapshot(source: a, destination: backups, policy: policy)
+        XCTAssertFalse(repaired.snapshot.libraryID == first.libraryID)
+        XCTAssertEqual(repaired.removedSnapshotCount, 0)
         XCTAssertTrue(try LocalBackupManager.validateSnapshot(at: first.url).verifiedChecksums)
     }
 
@@ -5855,7 +5997,11 @@ final class ReviewRegressionTests {
         let file = await reopened.mediaURL(for: media.url)
         XCTAssertTrue(file.map { FileManager.default.fileExists(atPath: $0.path) } == true)
         XCTAssertTrue(try await reopened.photoLibrarySnapshot().photos.isEmpty)
+        try await reopened.checkRevisionMediaMigration()
         try await reopened.discardArticleAutosaves(draftKey: "draft1")
+        XCTAssertTrue(try await reopened.photoLibrarySnapshot().photos.isEmpty)
+        _ = try await reopened.saveArticle(.init(banner: nil, body: "share", category: "Notes",
+            excerpt: "", media: [media], slug: "shared", status: .draft, tags: [], title: "Shared", expectedUpdatedAt: nil))
         XCTAssertEqual(try await reopened.photoLibrarySnapshot().photos.count, 1)
     }
 
@@ -7400,6 +7546,11 @@ private func makeTemporaryDirectory() throws -> URL {
 struct LeonBookUnitTests {
     static func main() async {
         var tests: [(String, () async throws -> Void)] = [
+            ("ReviewRegressionTests.testDiscardedSidecarHistoryAndSizeBudget", { try await ReviewRegressionTests().testDiscardedSidecarHistoryAndSizeBudget() }),
+            ("ReviewRegressionTests.testStaleMomentTrashItem", { try await ReviewRegressionTests().testStaleMomentTrashItem() }),
+            ("ReviewRegressionTests.testHiddenArticleBlocksFolderTrash", { try await ReviewRegressionTests().testHiddenArticleBlocksFolderTrash() }),
+            ("ReviewRegressionTests.testMomentPublicationDuringConcealmentAndStaleEdit", { try await AppInteractionTests().testMomentPublicationDuringConcealmentAndStaleEdit() }),
+            ("ReviewRegressionTests.testArticlePropertiesDuringSave", { try await AppInteractionTests().testArticlePropertiesDuringSave() }),
             ("ReviewRegressionTests.testLibraryRetentionIsolation", { try ReviewRegressionTests().testLibraryRetentionIsolation() }),
             ("ReviewRegressionTests.testRevisionMediaAndPrivateUploads", { try await ReviewRegressionTests().testRevisionMediaAndPrivateUploads() }),
             ("ReviewRegressionTests.testAnswerPublicationAndHiddenDraftIsolation", { try await AppInteractionTests().testAnswerPublicationAndHiddenDraftIsolation() }),
@@ -7467,6 +7618,9 @@ struct LeonBookUnitTests {
             ("ArticleExportTests.testPDFHasA4PagesAndCompleteContent", { try await ArticleExportTests().testPDFHasA4PagesAndCompleteContent() }),
             ("ArticleExportTests.testFailureCancellationAndSourceProtection", { try await ArticleExportTests().testFailureCancellationAndSourceProtection() }),
             ("ArticleExportTests.testRemoteImagesAndBatchPDF", { try await ArticleExportTests().testRemoteImagesAndBatchPDF() }),
+            ("DashboardTests.testUsageStatisticsRangesAndFilters", { try DashboardTests().testUsageStatisticsRangesAndFilters() }),
+            ("DashboardTests.testUsageStatisticsStore", { try await DashboardTests().testUsageStatisticsStore() }),
+            ("DashboardTests.testUsageStatisticsArticlePrivacy", { try DashboardTests().testUsageStatisticsArticlePrivacy() }),
             ("DashboardTests.testGridSnappingWrappingAndLegacyDimensions", { try DashboardTests().testGridSnappingWrappingAndLegacyDimensions() }),
             ("DashboardTests.testNativeResizeHandlesSnapReflowAndCancel", { try await DashboardTests().testNativeResizeHandlesSnapReflowAndCancel() }),
             ("DashboardTests.testDraggingModuleDownwardReordersDraft", { try await DashboardTests().testDraggingModuleDownwardReordersDraft() }),
@@ -7496,6 +7650,7 @@ struct LeonBookUnitTests {
             ("AppearanceTests.testPaletteTextAndButtonsRemainReadable", { try AppearanceTests().testPaletteTextAndButtonsRemainReadable() }),
             ("AppearanceTests.testLiveThemeSwitchPreservesEditorSelectionAndUndo", { try await AppearanceTests().testLiveThemeSwitchPreservesEditorSelectionAndUndo() }),
             ("InfiniteCanvasTests.testCanvasStorageValidationIsolationAndRecovery", { try await InfiniteCanvasTests().testCanvasStorageValidationIsolationAndRecovery() }),
+            ("StoragePerformanceTests.testIncrementalStorage", { try await StoragePerformanceTests().testIncrementalStorage() }),
             ("InfiniteCanvasTests.testCanvasWriterOrdersEditsAndPreservesConflictCopies", { try await InfiniteCanvasTests().testCanvasWriterOrdersEditsAndPreservesConflictCopies() }),
             ("InfiniteCanvasTests.testCanvasResourcesStayInsideWorkspace", { try await InfiniteCanvasTests().testCanvasResourcesStayInsideWorkspace() }),
             ("InfiniteCanvasTests.testCanvasRuntimeEditingConnectionsAndCulling", { try await InfiniteCanvasTests().testCanvasRuntimeEditingConnectionsAndCulling() }),
