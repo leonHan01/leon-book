@@ -173,38 +173,10 @@ extension LocalBlogStore {
 
     func migrateMediaReferencesIfNeeded() throws {
         let database = try db()
-        guard try database.text(
-            "SELECT value FROM metadata WHERE key = 'media_references_v1'"
-        ) != "with-revisions" else { return }
-
-        var owners: [(type: String, id: String, urls: [String])] = []
-        try database.query("SELECT slug, body, banner_json, media_json FROM articles") { row in
-            guard let slug = row.text(at: 0),
-                  let body = row.text(at: 1),
-                  let mediaJSON = row.text(at: 3) else { return }
-            let media: [NativeMedia] = (try? decode(mediaJSON)) ?? []
-            let banner: NativeBanner? = row.text(at: 2).flatMap { try? decode($0) }
-            owners.append((
-                "article",
-                slug,
-                media.map(\.url) + (banner.map { [$0.url] } ?? []) + embeddedMediaURLs(in: body)
-            ))
-        }
-        try database.query("SELECT id, images_json FROM moments") { row in
-            guard let id = row.text(at: 0), let imagesJSON = row.text(at: 1) else { return }
-            let images: [NativeMedia] = (try? decode(imagesJSON)) ?? []
-            owners.append(("moment", id, images.map(\.url)))
-        }
-        try database.query("SELECT id, body, images_json FROM question_answers") { row in
-            guard let id = row.text(at: 0),
-                  let body = row.text(at: 1),
-                  let imagesJSON = row.text(at: 2) else { return }
-            let images: [NativeMedia] = (try? decode(imagesJSON)) ?? []
-            owners.append(("answer", id, images.map(\.url) + embeddedMediaURLs(in: body)))
-        }
-
+        let version = try database.text("SELECT value FROM metadata WHERE key = 'media_references_v1'")
+        guard version != "with-revisions" else { return }
         try database.transaction {
-            try database.execute("DELETE FROM media_references WHERE owner_type != 'upload'")
+            if version != "done" { try rebuildCurrentMediaReferences(in: database) }
             // Backfill one snapshot at a time, without retaining every historic body.
             try database.query("SELECT sync_id, snapshot_json FROM article_revisions") { row in
                 guard let id = row.text(at: 0), let json = row.text(at: 1) else { return }
@@ -212,17 +184,9 @@ extension LocalBlogStore {
                     try indexRevisionMedia(snapshot, syncID: id)
                 } else {
                     let text = json.replacingOccurrences(of: "\\/", with: "/")
-                    try replaceMediaReferences(ownerType: "revision", ownerID: id,
+                    try replaceMediaReferences(ownerType: "privateRevision", ownerID: id,
                                                urls: embeddedMediaURLs(in: text), in: database)
                 }
-            }
-            for owner in owners {
-                try replaceMediaReferences(
-                    ownerType: owner.type,
-                    ownerID: owner.id,
-                    urls: owner.urls,
-                    in: database
-                )
             }
             try database.execute("""
             INSERT OR REPLACE INTO metadata(key, value)
@@ -231,9 +195,36 @@ extension LocalBlogStore {
         }
     }
 
+    private func rebuildCurrentMediaReferences(in database: SQLiteDatabase) throws {
+        try database.execute("DELETE FROM media_references WHERE owner_type IN ('article', 'moment', 'answer')")
+        try database.query("SELECT slug, body, banner_json, media_json FROM articles") { row in
+            guard let slug = row.text(at: 0), let body = row.text(at: 1), let mediaJSON = row.text(at: 3) else { return }
+            let media: [NativeMedia] = (try? decode(mediaJSON)) ?? []
+            let banner: NativeBanner? = row.text(at: 2).flatMap { try? decode($0) }
+            let urls = media.map(\.url) + (banner.map { [$0.url] } ?? []) + embeddedMediaURLs(in: body)
+            try replaceMediaReferences(ownerType: "article", ownerID: slug, urls: urls, in: database)
+        }
+        try database.query("SELECT id, images_json FROM moments") { row in
+            guard let id = row.text(at: 0), let imagesJSON = row.text(at: 1) else { return }
+            let images: [NativeMedia] = (try? decode(imagesJSON)) ?? []
+            try replaceMediaReferences(ownerType: "moment", ownerID: id, urls: images.map(\.url), in: database)
+        }
+        try database.query("SELECT id, body, images_json FROM question_answers") { row in
+            guard let id = row.text(at: 0), let body = row.text(at: 1), let imagesJSON = row.text(at: 2) else { return }
+            let images: [NativeMedia] = (try? decode(imagesJSON)) ?? []
+            try replaceMediaReferences(ownerType: "answer", ownerID: id,
+                                       urls: images.map(\.url) + embeddedMediaURLs(in: body), in: database)
+        }
+    }
+
     func indexRevisionMedia(_ snapshot: NativeArticleRevisionSnapshot, syncID: String) throws {
         let urls = snapshot.media.map(\.url) + (snapshot.banner.map { [$0.url] } ?? []) + embeddedMediaURLs(in: snapshot.body)
-        try replaceMediaReferences(ownerType: "revision", ownerID: syncID, urls: urls, in: db())
+        let type = snapshot.isPrivate ? "privateRevision" : "revision"
+        let other = snapshot.isPrivate ? "revision" : "privateRevision"
+        let database = try db()
+        try database.execute("DELETE FROM media_references WHERE owner_type = ? AND owner_id = ?",
+                             values: [.text(other), .text(syncID)])
+        try replaceMediaReferences(ownerType: type, ownerID: syncID, urls: urls, in: database)
     }
 
     func replaceMediaReferences(
@@ -248,7 +239,7 @@ extension LocalBlogStore {
         )
         let normalizedURLs = Set(urls.map(normalizeMediaURL).filter { $0.hasPrefix("/media/") })
         for url in normalizedURLs {
-            if ownerType != "revision" {
+            if ownerType != "revision" && ownerType != "privateRevision" {
                 try database.execute("DELETE FROM media_references WHERE owner_type = 'upload' AND normalized_url = ?",
                                      values: [.text(url)])
             }

@@ -304,7 +304,7 @@ extension LocalBlogStore {
         CREATE INDEX IF NOT EXISTS moments_trash_expiry_idx ON moments(delete_expires_at);
 
         CREATE TRIGGER IF NOT EXISTS media_references_revisions_delete AFTER DELETE ON article_revisions BEGIN
-            DELETE FROM media_references WHERE owner_type = 'revision' AND owner_id = old.sync_id;
+            DELETE FROM media_references WHERE owner_type IN ('revision', 'privateRevision') AND owner_id = old.sync_id;
         END;
         DROP TRIGGER IF EXISTS media_references_articles_delete;
         DROP TRIGGER IF EXISTS media_references_moments_delete;

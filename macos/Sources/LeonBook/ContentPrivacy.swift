@@ -74,9 +74,9 @@ extension LocalBlogStore {
         try db().query("""
         SELECT ref.normalized_url
         FROM media_references AS ref
-        LEFT JOIN article_revisions AS r ON ref.owner_type = 'revision' AND r.sync_id = ref.owner_id
+        LEFT JOIN article_revisions AS r ON ref.owner_type IN ('revision', 'privateRevision') AND r.sync_id = ref.owner_id
         LEFT JOIN articles AS a ON a.slug = CASE WHEN ref.owner_type = 'article' THEN ref.owner_id
-            WHEN ref.owner_type = 'revision' THEN COALESCE(r.article_slug, r.draft_key) END
+            WHEN ref.owner_type IN ('revision', 'privateRevision') THEN COALESCE(r.article_slug, r.draft_key) END
         LEFT JOIN moments AS m ON ref.owner_type = 'moment' AND m.id = ref.owner_id
         LEFT JOIN question_answers AS answer ON ref.owner_type = 'answer' AND answer.id = ref.owner_id
         LEFT JOIN questions AS q ON q.id = answer.question_id
@@ -84,11 +84,8 @@ extension LocalBlogStore {
         GROUP BY ref.normalized_url
         HAVING COALESCE(MIN(CASE WHEN ref.owner_type IN ('article', 'moment', 'answer')
                                 THEN COALESCE(a.is_private, m.is_private, q.is_private, 0) END),
-                        MAX(CASE WHEN ref.owner_type = 'upload' OR a.is_private = 1 THEN 1
-                                 WHEN ref.owner_type = 'revision' THEN
-                                     CASE WHEN json_valid(r.snapshot_json)
-                                          THEN COALESCE(json_extract(r.snapshot_json, '$.isPrivate'), 0) ELSE 1 END
-                                 ELSE 0 END)) = 1
+                        MAX(CASE WHEN ref.owner_type IN ('upload', 'privateRevision') OR a.is_private = 1
+                                 THEN 1 ELSE 0 END)) = 1
         """, values: path.map { [.text(normalizeMediaURL($0))] } ?? [], checkingCancellation: true) { row in
             if let url = row.text(at: 0) { hidden.insert(url) }
         }

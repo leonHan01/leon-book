@@ -12,6 +12,52 @@ final class InfiniteCanvasTests {
         try .decode(Data(#"{"nodes":[{"id":"note","type":"text","text":"知识地图","x":0,"y":0,"width":360,"height":260},{"id":"web","type":"link","url":"https://example.com","x":460,"y":50,"width":380,"height":300}],"edges":[{"id":"edge","fromNode":"note","toNode":"web","label":"参考"}]}"#.utf8))
     }
 
+    @MainActor
+    func testCanvasConcurrentEditsAndPrivacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("canvas-review-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LocalBlogStore(rootURL: root)
+        let second = LocalBlogStore(rootURL: root)
+        let initial = try await store.saveCanvas(id: UUID().uuidString, document: fixture(), expectedRevision: nil)
+        _ = try await second.loadCanvas(id: initial.id)
+        let writers = [store, second].map { InfiniteCanvasWriter(store: $0, snapshot: initial) }
+        for (index, writer) in writers.enumerated() {
+            var doc = initial.document
+            doc.nodes[0].text = "edit \(index)"
+            writer.enqueue(doc)
+        }
+        for writer in writers { try await writer.flush() }
+        try canvasExpect(writers[0].snapshot.id != writers[1].snapshot.id, "a simultaneous save must fork")
+        for (index, writer) in writers.enumerated() {
+            let loaded = try await store.loadCanvas(id: writer.snapshot.id)
+            try canvasExpect(loaded.document.nodes[0].text == "edit \(index)", "a window lost its changes")
+        }
+        let writer = writers[0]
+        do {
+            try writer.enqueueJSON(#"{"nodes":[],"edges":[{"id":"1","fromNode":"x","toNode":"y"}]}"#)
+            throw CanvasCheckFailure(description: "invalid request accepted")
+        } catch InfiniteCanvasError.invalid {}
+        do {
+            try await writer.flush()
+            throw CanvasCheckFailure(description: "flush ignored the rejected save")
+        } catch InfiniteCanvasError.invalid {}
+        writer.enqueue(writer.snapshot.document)
+        try await writer.flush()
+
+        let moment = try await store.saveMoment(text: "secret post", textRuns: [], images: [], isPrivate: true)
+        let article = try await store.saveArticle(.init(banner: nil, body: "secret", category: "", excerpt: "",
+            media: [], slug: "secret", status: .draft, tags: [], title: "secret title", expectedUpdatedAt: nil, isPrivate: true))
+        var doc = initial.document
+        doc.nodes[0].leonbook = .init(kind: "moment", id: moment.id, title: "secret post")
+        doc.nodes[1].type = "file"
+        doc.nodes[1].file = "articles/" + article.sourceRelativePath
+        doc.nodes[1].leonbook = .init(kind: "article", id: article.slug, title: article.title)
+        let data = try await store.canvasExportData(doc)
+        let exported = try InfiniteCanvasDocument.decode(data)
+        try canvasExpect(!String(decoding: data, as: UTF8.self).contains("secret"), "private metadata leaked")
+        try canvasExpect(exported.edges == doc.edges && exported.nodes.allSatisfy { $0.leonbook == nil }, "invalid placeholders")
+    }
+
     func testCanvasStorageValidationIsolationAndRecovery() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("canvas-store-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
